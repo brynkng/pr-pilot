@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>PR Narrative Reader — Token</title>
+    <!--
+      Token-entry surface (KTD2). This page runs in the EXTENSION context (options
+      page / action popup), never in the content script, so the fine-grained PAT
+      the user pastes here never transits the github.com page world. The token is
+      written to chrome.storage.local at TRUSTED_CONTEXTS by index.ts.
+
+      Content Security Policy is inherited from the manifest; all script is in the
+      bundled index.js (no inline handlers) so it satisfies MV3's default CSP.
+    -->
+    <style>
+      :root {
+        color-scheme: light dark;
+        font-family:
+          -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+      }
+      body {
+        margin: 0;
+        padding: 1.5rem 1.75rem;
+        max-width: 40rem;
+        line-height: 1.5;
+      }
+      h1 {
+        font-size: 1.15rem;
+        margin: 0 0 0.5rem;
+      }
+      p {
+        margin: 0.5rem 0;
+        font-size: 0.9rem;
+      }
+      label {
+        display: block;
+        font-weight: 600;
+        font-size: 0.85rem;
+        margin: 1rem 0 0.35rem;
+      }
+      input[type='password'],
+      input[type='text'] {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 0.5rem 0.6rem;
+        font: inherit;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        border: 1px solid #8886;
+        border-radius: 6px;
+      }
+      .row {
+        display: flex;
+        gap: 0.5rem;
+        align-items: center;
+        margin-top: 0.75rem;
+        flex-wrap: wrap;
+      }
+      button {
+        font: inherit;
+        padding: 0.45rem 0.9rem;
+        border-radius: 6px;
+        border: 1px solid #8886;
+        background: #2563eb;
+        color: #fff;
+        cursor: pointer;
+      }
+      button.secondary {
+        background: transparent;
+        color: inherit;
+      }
+      button:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      .status {
+        margin-top: 0.85rem;
+        font-size: 0.85rem;
+        min-height: 1.2em;
+      }
+      .status[data-tone='ok'] {
+        color: #15803d;
+      }
+      .status[data-tone='error'] {
+        color: #b91c1c;
+      }
+      .hint {
+        font-size: 0.8rem;
+        opacity: 0.8;
+      }
+      code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 0.8rem;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>PR Narrative Reader — GitHub token</h1>
+    <p>
+      Paste a <strong>fine-grained personal access token</strong>. Scope it to the specific
+      repositories you review — not "all repositories" — with
+      <code>Pull requests: Read and write</code> and <code>Contents: Read</code>.
+    </p>
+    <p class="hint">
+      The token is stored in <code>chrome.storage.local</code> (trusted contexts only) and is read
+      only by the extension's service worker. It never leaves your browser and is never exposed to
+      the GitHub page.
+    </p>
+
+    <label for="token">Fine-grained PAT</label>
+    <input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="github_pat_…" />
+
+    <div class="row">
+      <button id="save" type="button">Save token</button>
+      <button id="reveal" type="button" class="secondary">Show</button>
+      <button id="clear" type="button" class="secondary">Clear stored token</button>
+    </div>
+
+    <div id="status" class="status" role="status" aria-live="polite"></div>
+
+    <script type="module" src="./index.js"></script>
+  </body>
+</html>

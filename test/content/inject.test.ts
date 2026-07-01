@@ -1,0 +1,235 @@
+/**
+ * U2 content-script tests (plan §U2 test scenarios):
+ *  - overlay mounts on a simulated PR page load;
+ *  - re-mounts on a simulated `turbo:load` WITHOUT double-injecting (de-dupe);
+ *  - PR coordinate detection from the URL;
+ *  - content↔SW message round-trip resolves a manifest (messenger mocked);
+ *  - the U6 `renderManifest` seam renders the chunk count via textContent.
+ *
+ * Uses a dependency-free DOM stub (`_dom.ts`) + a mocked SW messenger — the plan
+ * calls for a chrome/browser mock, not a real DOM engine.
+ */
+import { describe, expect, it, vi } from 'vitest';
+// The real webextension-polyfill throws at import unless chrome.runtime.id is
+// set; mock it (inject tests always inject their own messenger, so the mock's
+// runtime.sendMessage is never exercised here).
+vi.mock('webextension-polyfill', () => import('../_polyfill-mock.js'));
+import {
+  OVERLAY_HOST_ID,
+  detectCoordinates,
+  ensureOverlayHost,
+  installMountLifecycle,
+  mountOverlay,
+  parsePrPath,
+  prKey,
+  renderManifest,
+  type ContentMessenger,
+} from '../../src/content/inject.js';
+import type { GetManifestResponse } from '../../src/background/messages.js';
+import type { NarrativeManifest } from '../../src/manifest-model/schema.js';
+import { FakeDocument, FakeWindow, type FakeShadowRoot } from './_dom.js';
+
+/** A manifest the mocked SW returns. */
+function manifest(): NarrativeManifest {
+  return {
+    schemaVersion: 1,
+    pr: { owner: 'octocat', repo: 'hello-world', number: 42, headSha: 'a'.repeat(40) },
+    chunks: [
+      {
+        id: 'c1',
+        contentHash: 'h1',
+        path: 'src/index.ts',
+        title: 'Entry point',
+        signals: [],
+        provenance: 'structural',
+      },
+    ],
+    sequence: { causalOrder: ['c1'], commitOrder: ['c1'] },
+    verdicts: [],
+  };
+}
+
+/** A messenger that resolves a manifest and counts calls. */
+function okMessenger(): ContentMessenger & { calls: number } {
+  const m = {
+    calls: 0,
+    async sendMessage(): Promise<GetManifestResponse> {
+      m.calls += 1;
+      return { ok: true, manifest: manifest() };
+    },
+  };
+  return m;
+}
+
+const PR_PATH = '/octocat/hello-world/pull/42';
+
+describe('parsePrPath', () => {
+  it('parses owner/repo/number from a PR URL (with and without a sub-tab)', () => {
+    expect(parsePrPath(PR_PATH)).toEqual({ owner: 'octocat', repo: 'hello-world', number: 42 });
+    expect(parsePrPath('/octocat/hello-world/pull/42/files')).toEqual({
+      owner: 'octocat',
+      repo: 'hello-world',
+      number: 42,
+    });
+  });
+
+  it('returns undefined off a PR page', () => {
+    expect(parsePrPath('/octocat/hello-world')).toBeUndefined();
+    expect(parsePrPath('/octocat/hello-world/issues/42')).toBeUndefined();
+    expect(parsePrPath('/')).toBeUndefined();
+  });
+});
+
+describe('detectCoordinates', () => {
+  it('derives coordinates on a PR page and nothing elsewhere', () => {
+    const doc = new FakeDocument() as unknown as Document;
+    expect(
+      detectCoordinates({ pathname: PR_PATH } as Location, doc),
+    ).toEqual({ owner: 'octocat', repo: 'hello-world', number: 42 });
+    expect(
+      detectCoordinates({ pathname: '/octocat/hello-world' } as Location, doc),
+    ).toBeUndefined();
+  });
+});
+
+describe('ensureOverlayHost (shadow DOM + de-dupe)', () => {
+  it('creates one host with a shadow root, then de-dupes for the same PR', () => {
+    const doc = new FakeDocument();
+    const key = prKey({ owner: 'octocat', repo: 'hello-world', number: 42 });
+
+    const first = ensureOverlayHost(doc as unknown as Document, key);
+    expect(first).toBeTruthy();
+    expect(doc.getElementById(OVERLAY_HOST_ID)).toBeTruthy();
+
+    // Second call for the SAME PR is a no-op (de-dupe → undefined).
+    const second = ensureOverlayHost(doc as unknown as Document, key);
+    expect(second).toBeUndefined();
+    // Still exactly one host in the body.
+    expect(doc.body.children.filter((c) => c.id === OVERLAY_HOST_ID)).toHaveLength(1);
+  });
+
+  it('re-keys and reuses the host when navigating to a DIFFERENT PR', () => {
+    const doc = new FakeDocument();
+    const rootA = ensureOverlayHost(doc as unknown as Document, 'octocat/hello-world/42');
+    const rootB = ensureOverlayHost(doc as unknown as Document, 'octocat/hello-world/43');
+    expect(rootA).toBeTruthy();
+    expect(rootB).toBeTruthy(); // different PR → not de-duped
+    expect(doc.body.children.filter((c) => c.id === OVERLAY_HOST_ID)).toHaveLength(1);
+  });
+});
+
+describe('renderManifest (U6 seam placeholder)', () => {
+  it('renders the chunk count as textContent (no innerHTML)', () => {
+    const doc = new FakeDocument();
+    const host = doc.createElement('div');
+    const root = host.attachShadow({ mode: 'open' }) as unknown as FakeShadowRoot;
+
+    renderManifest(root as unknown as ShadowRoot, manifest());
+    expect(root.collectText()).toContain('1 chunk');
+    expect(root.collectText()).toContain('octocat/hello-world#42');
+  });
+});
+
+describe('mountOverlay (content↔SW round-trip)', () => {
+  it('mounts on a PR page and renders the SW-returned manifest', async () => {
+    const doc = new FakeDocument();
+    const messenger = okMessenger();
+
+    const mounted = await mountOverlay(
+      { location: { pathname: PR_PATH } as Location, document: doc as unknown as Document },
+      messenger,
+    );
+
+    expect(mounted).toBe(true);
+    expect(messenger.calls).toBe(1);
+    const host = doc.getElementById(OVERLAY_HOST_ID);
+    expect(host?.shadowRoot?.collectText()).toContain('1 chunk');
+  });
+
+  it('is a no-op off a PR page', async () => {
+    const doc = new FakeDocument();
+    const messenger = okMessenger();
+    const mounted = await mountOverlay(
+      { location: { pathname: '/octocat/hello-world' } as Location, document: doc as unknown as Document },
+      messenger,
+    );
+    expect(mounted).toBe(false);
+    expect(messenger.calls).toBe(0);
+  });
+
+  it('surfaces an SW error into the overlay without throwing', async () => {
+    const doc = new FakeDocument();
+    const messenger: ContentMessenger = {
+      async sendMessage(): Promise<GetManifestResponse> {
+        return { ok: false, error: 'no token configured' };
+      },
+    };
+    const mounted = await mountOverlay(
+      { location: { pathname: PR_PATH } as Location, document: doc as unknown as Document },
+      messenger,
+    );
+    expect(mounted).toBe(true);
+    expect(doc.getElementById(OVERLAY_HOST_ID)?.shadowRoot?.collectText()).toContain(
+      'no token configured',
+    );
+  });
+});
+
+describe('installMountLifecycle (Turbo/SPA re-mount, de-duped)', () => {
+  it('mounts once initially and re-mounts on turbo:load WITHOUT double-injecting', async () => {
+    const win = new FakeWindow(PR_PATH);
+    const doc = new FakeDocument();
+    const messenger = okMessenger();
+
+    const dispose = installMountLifecycle(
+      { window: win as unknown as Window, document: doc as unknown as Document },
+      messenger,
+    );
+
+    // Let the initial async mount settle.
+    await vi.waitFor(() => expect(messenger.calls).toBeGreaterThanOrEqual(1));
+    expect(doc.body.children.filter((c) => c.id === OVERLAY_HOST_ID)).toHaveLength(1);
+
+    // Simulate a Turbo navigation to the SAME PR: the overlay must NOT be
+    // re-created (de-dupe), so still exactly one host.
+    win.dispatch('turbo:load');
+    await vi.waitFor(() => expect(doc.body.children.filter((c) => c.id === OVERLAY_HOST_ID)).toHaveLength(1));
+
+    // A popstate to the same PR is likewise de-duped.
+    win.dispatch('popstate');
+    await Promise.resolve();
+    expect(doc.body.children.filter((c) => c.id === OVERLAY_HOST_ID)).toHaveLength(1);
+
+    // The MutationObserver fallback fires but also de-dupes.
+    win.lastObserver?.trigger();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(doc.body.children.filter((c) => c.id === OVERLAY_HOST_ID)).toHaveLength(1);
+
+    // Disposer removes all listeners + disconnects the observer.
+    dispose();
+    expect(win.listenerCount('turbo:load')).toBe(0);
+    expect(win.listenerCount('popstate')).toBe(0);
+    expect(win.lastObserver?.observing).toBe(false);
+  });
+
+  it('re-mounts (new host reuse) when Turbo navigates to a DIFFERENT PR', async () => {
+    const win = new FakeWindow(PR_PATH);
+    const doc = new FakeDocument();
+    const messenger = okMessenger();
+
+    installMountLifecycle(
+      { window: win as unknown as Window, document: doc as unknown as Document },
+      messenger,
+    );
+    await vi.waitFor(() => expect(messenger.calls).toBe(1));
+
+    // Navigate to a different PR, then fire turbo:load.
+    win.location.pathname = '/octocat/hello-world/pull/99';
+    win.dispatch('turbo:load');
+    await vi.waitFor(() => expect(messenger.calls).toBe(2));
+
+    // Still one host element (re-keyed + reused), now showing the new PR.
+    expect(doc.body.children.filter((c) => c.id === OVERLAY_HOST_ID)).toHaveLength(1);
+  });
+});

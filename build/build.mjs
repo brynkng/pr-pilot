@@ -2,13 +2,18 @@
 /**
  * Build pipeline.
  *
- * Established in Wave 0 (manifest selection) and extended in U4 to bundle the
- * offscreen document and stage its WASM assets:
+ * Established in Wave 0 (manifest selection), extended in U4 (offscreen bundle +
+ * WASM assets), and completed in U2 (service-worker, content-script, options,
+ * and offscreen HTML) so both `chrome` and `firefox` targets build:
  *
  *  - Build-time manifest selection (KTD7: Chrome `service_worker` vs Firefox
  *    `scripts`) → `dist/manifest.json`.
  *  - Bundle the offscreen analysis entry (`src/offscreen/index.ts`) as ESM →
- *    `dist/offscreen/index.js`.
+ *    `dist/offscreen/index.js`, plus its `offscreen/index.html` page.
+ *  - Bundle the service worker (`src/background/index.ts` → `dist/background/index.js`),
+ *    the content script (`src/content/inject.ts` → `dist/content/inject.js`), and
+ *    the options page (`src/options/index.ts` → `dist/options/index.js` + its
+ *    `options/index.html`) — the exact paths the manifests reference.
  *  - Copy the per-language tree-sitter grammar `.wasm` files into
  *    `dist/offscreen/grammars/` — these are loaded at runtime via
  *    `chrome.runtime.getURL('offscreen/grammars/<lang>.wasm')` from
@@ -18,9 +23,6 @@
  *    offscreen bundle: `@ast-grep/wasm` calls `Parser.init()` (no options), so
  *    web-tree-sitter resolves its core wasm via `new URL('web-tree-sitter.wasm',
  *    import.meta.url)` — i.e. adjacent to the emitted offscreen module.
- *
- * The content-script and service-worker bundles remain U2's responsibility;
- * this build does not emit them yet.
  */
 import { copyFile, mkdir } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
@@ -44,8 +46,14 @@ if (!manifestFile) {
 const distDir = resolve(projectRoot, 'dist');
 const offscreenDistDir = resolve(distDir, 'offscreen');
 const grammarsDistDir = resolve(offscreenDistDir, 'grammars');
+const backgroundDistDir = resolve(distDir, 'background');
+const contentDistDir = resolve(distDir, 'content');
+const optionsDistDir = resolve(distDir, 'options');
 
 await mkdir(grammarsDistDir, { recursive: true });
+await mkdir(backgroundDistDir, { recursive: true });
+await mkdir(contentDistDir, { recursive: true });
+await mkdir(optionsDistDir, { recursive: true });
 
 // 1. Manifest selection.
 await copyFile(resolve(projectRoot, manifestFile), resolve(distDir, 'manifest.json'));
@@ -105,7 +113,7 @@ const stubNodeBuiltins = {
   },
 };
 
-// 4. Bundle the offscreen analysis entry (ESM).
+// 4. Bundle the offscreen analysis entry (ESM) — carries the WASM analysis graph.
 await esbuild.build({
   entryPoints: [resolve(projectRoot, 'src/offscreen/index.ts')],
   outfile: resolve(offscreenDistDir, 'index.js'),
@@ -121,9 +129,47 @@ await esbuild.build({
   logLevel: 'info',
 });
 
+/**
+ * 5. Bundle the extension-context entries: the service worker, the content
+ * script, and the options page. These import `webextension-polyfill` (pure JS —
+ * no WASM), and the SW imports the SW↔offscreen contract from the light
+ * `offscreen/contract.ts` (NOT `offscreen/index.ts`), so none of them drag in
+ * the tree-sitter/ast-grep WASM graph — only the offscreen bundle does.
+ */
+const entryBundles = [
+  { in: 'src/background/index.ts', out: resolve(backgroundDistDir, 'index.js') },
+  { in: 'src/content/inject.ts', out: resolve(contentDistDir, 'inject.js') },
+  { in: 'src/options/index.ts', out: resolve(optionsDistDir, 'index.js') },
+];
+
+for (const bundle of entryBundles) {
+  await esbuild.build({
+    entryPoints: [resolve(projectRoot, bundle.in)],
+    outfile: bundle.out,
+    bundle: true,
+    format: 'esm',
+    platform: 'browser',
+    target: 'es2022',
+    logLevel: 'info',
+  });
+}
+
+/**
+ * 6. Copy the static HTML pages the manifests / offscreen host reference. The
+ * options page is the manifest's `options_ui` + `action` popup; the offscreen
+ * page is loaded by `chrome.offscreen.createDocument('offscreen/index.html')`.
+ */
+const htmlCopies = [
+  { from: 'src/options/index.html', to: resolve(optionsDistDir, 'index.html') },
+  { from: 'src/offscreen/index.html', to: resolve(offscreenDistDir, 'index.html') },
+];
+for (const { from, to } of htmlCopies) {
+  await copyFile(resolve(projectRoot, from), to);
+}
+
 console.log(`[build] Selected ${manifestFile} -> dist/manifest.json (target=${target}).`);
-console.log('[build] Bundled src/offscreen/index.ts -> dist/offscreen/index.js.');
+console.log('[build] Bundled offscreen, background (SW), content, and options entries.');
+console.log('[build] Copied options/index.html + offscreen/index.html into dist/.');
 console.log(
   `[build] Staged ${grammarCopies.length} grammar wasm + web-tree-sitter core into dist/offscreen/.`,
 );
-console.log('[build] Content-script / service-worker bundling is U2 (not emitted here).');

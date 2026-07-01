@@ -27,6 +27,10 @@ import {
 } from '../manifest-model/schema.js';
 import { segment } from '../analysis/segment.js';
 import { classifyFiles, parseGitAttributes } from '../analysis/noise.js';
+// U5's real ranker. U4 keeps `defaultRank` as the identity fallback and default
+// param (message contract intact); wiring `rank` at the auto-registration call
+// below is U2's single swap-in point that puts U5 into the production pipeline.
+import { rank } from '../analysis/rank.js';
 import type {
   AnalysisFile,
   AnalysisInput,
@@ -40,35 +44,21 @@ import type {
 // Message contract (SW <-> offscreen, over chrome.runtime)
 // ---------------------------------------------------------------------------
 
-/** Message type discriminator for the analysis request. */
-export const ANALYZE_PR_MESSAGE = 'pr-narrative-reader/analyze-pr' as const;
-
-/**
- * The request the service worker sends to the offscreen document. `target`
- * scopes the message to the offscreen document (the SW may broadcast).
- */
-export interface AnalyzePrRequest {
-  type: typeof ANALYZE_PR_MESSAGE;
-  target: 'offscreen';
-  input: AnalysisInput;
-}
-
-/** The response the offscreen document returns to the service worker. */
-export type AnalyzePrResponse =
-  | { ok: true; manifest: NarrativeManifest }
-  | { ok: false; error: string };
-
-/** Type guard for the analyze-PR request shape. */
-export function isAnalyzePrRequest(value: unknown): value is AnalyzePrRequest {
-  if (typeof value !== 'object' || value === null) return false;
-  const v = value as Record<string, unknown>;
-  return (
-    v['type'] === ANALYZE_PR_MESSAGE &&
-    v['target'] === 'offscreen' &&
-    typeof v['input'] === 'object' &&
-    v['input'] !== null
-  );
-}
+// The contract itself lives in a dependency-light module so the SERVICE-WORKER
+// bundle can import it without pulling in this file's WASM analysis graph. It is
+// re-exported here verbatim, so U4's public surface (and every existing import
+// of `ANALYZE_PR_MESSAGE` / `isAnalyzePrRequest` / the request-response types
+// from `offscreen/index.js`) is unchanged.
+export {
+  ANALYZE_PR_MESSAGE,
+  isAnalyzePrRequest,
+  type AnalyzePrRequest,
+  type AnalyzePrResponse,
+} from './contract.js';
+// Also import for local use in the listener below (a re-export does not bind
+// the name in this module's scope).
+import { isAnalyzePrRequest } from './contract.js';
+import type { AnalyzePrRequest, AnalyzePrResponse } from './contract.js';
 
 // ---------------------------------------------------------------------------
 // Bundled grammar manifest (web_accessible_resources)
@@ -222,6 +212,9 @@ export function registerOffscreenListener(rank: RankFn = defaultRank): boolean {
 }
 
 // Auto-register when loaded as the offscreen document (no-op under tests/Node).
-registerOffscreenListener();
+// U2 swaps U5's `rank` in here — the production pipeline scores/orders with U5
+// instead of the identity `defaultRank`. `registerOffscreenListener`'s default
+// param and the SW↔offscreen message contract are unchanged.
+registerOffscreenListener(rank);
 
 export type { AnalysisInput, AnalysisFile, RankFn };
