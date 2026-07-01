@@ -1,0 +1,34 @@
+{
+  "manifest_version": 3,
+  "name": "PR Narrative Reader",
+  "version": "0.1.0",
+  "description": "Turns a bare GitHub PR into a prioritized, navigable narrative computed entirely client-side.",
+  "minimum_chrome_version": "116",
+  "permissions": ["storage", "offscreen"],
+  "host_permissions": ["https://github.com/*", "https://api.github.com/*"],
+  "background": {
+    "service_worker": "background/index.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://github.com/*/*/pull/*"],
+      "js": ["content/inject.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "options_ui": {
+    "page": "options/index.html",
+    "open_in_tab": true
+  },
+  "action": {
+    "default_title": "PR Narrative Reader",
+    "default_popup": "options/index.html"
+  },
+  "web_accessible_resources": [
+    {
+      "resources": ["offscreen/grammars/*"],
+      "matches": ["https://github.com/*"]
+    }
+  ]
+}

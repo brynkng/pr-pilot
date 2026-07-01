@@ -1,0 +1,39 @@
+{
+  "manifest_version": 3,
+  "name": "PR Narrative Reader",
+  "version": "0.1.0",
+  "description": "Turns a bare GitHub PR into a prioritized, navigable narrative computed entirely client-side.",
+  "permissions": ["storage"],
+  "host_permissions": ["https://github.com/*", "https://api.github.com/*"],
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "pr-narrative-reader@chartbeat.dev",
+      "strict_min_version": "121.0"
+    }
+  },
+  "background": {
+    "scripts": ["background/index.js"],
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://github.com/*/*/pull/*"],
+      "js": ["content/inject.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "options_ui": {
+    "page": "options/index.html",
+    "open_in_tab": true
+  },
+  "action": {
+    "default_title": "PR Narrative Reader",
+    "default_popup": "options/index.html"
+  },
+  "web_accessible_resources": [
+    {
+      "resources": ["offscreen/grammars/*"],
+      "matches": ["https://github.com/*"]
+    }
+  ]
+}
