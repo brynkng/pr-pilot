@@ -1,0 +1,197 @@
+/**
+ * U3 pulls tests (plan §U3 test scenarios):
+ *  - paginated file fetch assembles the FULL set (follows Link: rel="next");
+ *  - a file with an omitted `patch` is tolerated (previousPath likewise);
+ *  - unknown status degrades without crashing;
+ *  - `.gitattributes` at head ref returns text, and 404 → undefined;
+ *  - fetchRawPrData assembles the RawPrData seam (pr/files/commits/gitattributes).
+ */
+import { describe, expect, it, vi } from 'vitest';
+import { GithubClient } from '../../../src/background/github/client.js';
+import type { TokenProvider } from '../../../src/background/github/auth.js';
+import {
+  fetchCommits,
+  fetchFiles,
+  fetchGitattributes,
+  fetchRawPrData,
+  fetchUnifiedDiff,
+  parseNextLink,
+  type RawPrData,
+} from '../../../src/background/github/pulls.js';
+import { jsonResponse, textResponse } from './helpers.js';
+
+const tokens: TokenProvider = { getToken: async () => 'ghp_test' };
+const clientWith = (fetchImpl: typeof fetch): GithubClient =>
+  new GithubClient(tokens, { fetchImpl, maxRetries: 0 });
+
+describe('parseNextLink', () => {
+  it('extracts the rel="next" URL', () => {
+    const link =
+      '<https://api.github.com/repositories/1/pulls/1/files?per_page=100&page=2>; rel="next", ' +
+      '<https://api.github.com/repositories/1/pulls/1/files?per_page=100&page=3>; rel="last"';
+    expect(parseNextLink(link)).toBe(
+      'https://api.github.com/repositories/1/pulls/1/files?per_page=100&page=2',
+    );
+    expect(parseNextLink(null)).toBeUndefined();
+    expect(parseNextLink('<https://x>; rel="last"')).toBeUndefined();
+  });
+});
+
+describe('fetchFiles', () => {
+  it('assembles the full paginated set following the Link header', async () => {
+    const page1 = [
+      { filename: 'a.ts', status: 'modified', patch: '@@ -1 +1 @@', additions: 1, deletions: 1 },
+      { filename: 'b.ts', status: 'added', patch: '@@ +1 @@', additions: 5, deletions: 0 },
+    ];
+    const page2 = [
+      {
+        filename: 'c.ts',
+        previous_filename: 'old-c.ts',
+        status: 'renamed',
+        patch: '@@ -1 +1 @@',
+        additions: 0,
+        deletions: 0,
+      },
+    ];
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        jsonResponse(page1, {
+          headers: { link: '<https://api.github.com/next-page>; rel="next"' },
+        }),
+      )
+      .mockResolvedValueOnce(jsonResponse(page2)); // no Link → last page
+
+    const files = await fetchFiles(clientWith(fetchImpl), 'o', 'r', 1);
+
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    // second request follows the absolute Link URL
+    expect(fetchImpl.mock.calls[1]![0]).toBe('https://api.github.com/next-page');
+    expect(files.map((f) => f.path)).toEqual(['a.ts', 'b.ts', 'c.ts']);
+    // rename carries previousPath
+    expect(files[2]).toMatchObject({ path: 'c.ts', previousPath: 'old-c.ts', status: 'renamed' });
+    // first page request uses per_page=100
+    expect(String(fetchImpl.mock.calls[0]![0])).toContain('per_page=100');
+  });
+
+  it('tolerates an omitted patch (binary / oversized) and omits previousPath', async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      jsonResponse([
+        { filename: 'image.png', status: 'added', additions: 0, deletions: 0 }, // no patch
+      ]),
+    );
+    const files = await fetchFiles(clientWith(fetchImpl), 'o', 'r', 1);
+    expect(files).toHaveLength(1);
+    expect(files[0]!.patch).toBeUndefined();
+    expect('patch' in files[0]!).toBe(false); // omitted, not set to undefined
+    expect('previousPath' in files[0]!).toBe(false);
+  });
+
+  it('degrades an unknown status to "modified" without crashing', async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      jsonResponse([{ filename: 'x', status: 'quantum-superposed', additions: 1, deletions: 0 }]),
+    );
+    const files = await fetchFiles(clientWith(fetchImpl), 'o', 'r', 1);
+    expect(files[0]!.status).toBe('modified');
+  });
+});
+
+describe('fetchCommits', () => {
+  it('normalizes sha + message across pages', async () => {
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        jsonResponse([{ sha: 's1', commit: { message: 'first' } }], {
+          headers: { link: '<https://api.github.com/commits-2>; rel="next"' },
+        }),
+      )
+      .mockResolvedValueOnce(jsonResponse([{ sha: 's2', commit: { message: 'second' } }]));
+    const commits = await fetchCommits(clientWith(fetchImpl), 'o', 'r', 1);
+    expect(commits).toEqual([
+      { sha: 's1', message: 'first' },
+      { sha: 's2', message: 'second' },
+    ]);
+  });
+});
+
+describe('fetchUnifiedDiff', () => {
+  it('requests the raw diff via the diff Accept header', async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(textResponse('diff --git a/x b/x'));
+    const diff = await fetchUnifiedDiff(clientWith(fetchImpl), 'o', 'r', 1);
+    expect(diff).toBe('diff --git a/x b/x');
+    const headers = (fetchImpl.mock.calls[0]![1] as RequestInit).headers as Record<string, string>;
+    expect(headers['Accept']).toBe('application/vnd.github.diff');
+  });
+});
+
+describe('fetchGitattributes', () => {
+  it('returns raw .gitattributes text at the ref', async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(textResponse('*.min.js linguist-generated'));
+    const text = await fetchGitattributes(clientWith(fetchImpl), 'o', 'r', 'deadbeef');
+    expect(text).toBe('*.min.js linguist-generated');
+    expect(String(fetchImpl.mock.calls[0]![0])).toContain('/contents/.gitattributes?ref=deadbeef');
+  });
+
+  it('returns undefined when .gitattributes is absent (404)', async () => {
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response('{"message":"Not Found"}', { status: 404 }));
+    const text = await fetchGitattributes(clientWith(fetchImpl), 'o', 'r', 'deadbeef');
+    expect(text).toBeUndefined();
+  });
+
+  it('propagates a non-404 error', async () => {
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response('{"message":"boom"}', { status: 500 }));
+    await expect(fetchGitattributes(clientWith(fetchImpl), 'o', 'r', 'deadbeef')).rejects.toThrow();
+  });
+});
+
+describe('fetchRawPrData (the U4 seam)', () => {
+  it('assembles pr + files + commits + gitattributes', async () => {
+    // Route by URL so files/commits/contents/pull resolve independently.
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation((url) => {
+      const u = String(url);
+      if (u.endsWith('/pulls/7') || u.endsWith('/pulls/7?')) {
+        return Promise.resolve(jsonResponse({ number: 7, head: { sha: 'headsha123' } }));
+      }
+      if (u.includes('/pulls/7/files')) {
+        return Promise.resolve(
+          jsonResponse([{ filename: 'src/x.ts', status: 'modified', patch: '@@', additions: 2, deletions: 1 }]),
+        );
+      }
+      if (u.includes('/pulls/7/commits')) {
+        return Promise.resolve(jsonResponse([{ sha: 'c1', commit: { message: 'do a thing' } }]));
+      }
+      if (u.includes('/contents/.gitattributes')) {
+        expect(u).toContain('ref=headsha123'); // pinned to the resolved head sha
+        return Promise.resolve(textResponse('* text=auto'));
+      }
+      throw new Error(`unexpected url ${u}`);
+    });
+
+    const data: RawPrData = await fetchRawPrData(clientWith(fetchImpl), 'o', 'r', 7);
+
+    expect(data.pr).toEqual({ owner: 'o', repo: 'r', number: 7, headSha: 'headsha123' });
+    expect(data.files).toEqual([
+      { path: 'src/x.ts', status: 'modified', patch: '@@', additions: 2, deletions: 1 },
+    ]);
+    expect(data.commits).toEqual([{ sha: 'c1', message: 'do a thing' }]);
+    expect(data.gitattributes).toBe('* text=auto');
+  });
+
+  it('omits gitattributes when the repo has none (404)', async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation((url) => {
+      const u = String(url);
+      if (u.includes('/contents/.gitattributes')) {
+        return Promise.resolve(new Response('{}', { status: 404 }));
+      }
+      if (u.includes('/files')) return Promise.resolve(jsonResponse([]));
+      if (u.includes('/commits')) return Promise.resolve(jsonResponse([]));
+      return Promise.resolve(jsonResponse({ number: 7, head: { sha: 'h' } }));
+    });
+    const data = await fetchRawPrData(clientWith(fetchImpl), 'o', 'r', 7);
+    expect('gitattributes' in data).toBe(false);
+  });
+});

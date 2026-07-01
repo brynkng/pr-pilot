@@ -1,0 +1,338 @@
+/**
+ * U3 — GitHub REST client (service worker).
+ *
+ * An authenticated `fetch` wrapper for `api.github.com` (KTD2, U3) providing:
+ *  - bounded concurrency (a pool of ~6) so we never approach GitHub's
+ *    100-concurrent secondary limit;
+ *  - a per-request `AbortController` with a timeout under the MV3 service
+ *    worker's 30s fetch cap, so a slow/large fetch aborts cleanly;
+ *  - backoff that honors `Retry-After` and the `x-ratelimit-*` reset window on
+ *    403/429 (primary + secondary rate limits), then retries;
+ *  - **scrubbing of the Authorization header/token value from every thrown
+ *    error and any log string** — the credential must never leak (KTD2, Risks:
+ *    token exposure).
+ *
+ * All GitHub API access in the extension routes through here (content scripts
+ * cannot fetch `api.github.com` cross-origin — KTD1), so this is the single
+ * choke point for auth, limits, and scrubbing.
+ */
+
+import type { TokenProvider } from './auth.js';
+
+/** Base URL for the GitHub REST API. */
+export const GITHUB_API_BASE = 'https://api.github.com';
+
+/** GitHub REST API version header value (KTD "REST 2022-11-28"). */
+export const GITHUB_API_VERSION = '2022-11-28';
+
+/**
+ * The placeholder substituted for any secret (token value / Authorization
+ * header) found in an outgoing error or log string. Exported for tests.
+ */
+export const REDACTED = '[REDACTED]';
+
+/** Options controlling the client's concurrency, timeout, and backoff. */
+export interface GithubClientOptions {
+  /** Max in-flight requests. GitHub's secondary limit is 100 concurrent; default 6. */
+  maxConcurrency?: number;
+  /** Per-request timeout in ms; must stay under the SW's 30s fetch cap. Default 25000. */
+  timeoutMs?: number;
+  /** Max retry attempts after the initial try (rate-limit / abort / network). Default 4. */
+  maxRetries?: number;
+  /** Base backoff in ms for exponential fallback when no server hint is present. Default 1000. */
+  baseBackoffMs?: number;
+  /** Ceiling for any single backoff wait in ms (caps honored server hints too). Default 60000. */
+  maxBackoffMs?: number;
+  /** Injectable sleep, for deterministic tests. Defaults to a real timer. */
+  sleep?: (ms: number) => Promise<void>;
+  /** Injectable clock (epoch ms), for deterministic rate-limit-reset math in tests. */
+  now?: () => number;
+  /** Injectable `fetch`, for tests. Defaults to the global `fetch`. */
+  fetchImpl?: typeof fetch;
+}
+
+/** Per-call options for a single request. */
+export interface RequestOptions {
+  method?: string;
+  /** Extra request headers (merged over the defaults; `Authorization` is set internally). */
+  headers?: Record<string, string>;
+  /** Overrides the default `Accept: application/vnd.github+json`. */
+  accept?: string;
+  /** Request body (already-serialized). */
+  body?: string;
+  /** Abort signal from the caller; combined with the internal timeout signal. */
+  signal?: AbortSignal;
+}
+
+/**
+ * An error thrown for a non-OK HTTP response after retries are exhausted (or
+ * for a non-retryable status). Carries the status and a scrubbed body snippet.
+ * Its `message` and all fields are guaranteed free of the token/Authorization.
+ */
+export class GithubApiError extends Error {
+  readonly status: number;
+  /** Scrubbed response body snippet (may be empty). */
+  readonly bodySnippet: string;
+
+  constructor(status: number, scrubbedMessage: string, bodySnippet: string) {
+    super(scrubbedMessage);
+    this.name = 'GithubApiError';
+    this.status = status;
+    this.bodySnippet = bodySnippet;
+  }
+}
+
+const DEFAULTS = {
+  maxConcurrency: 6,
+  timeoutMs: 25_000,
+  maxRetries: 4,
+  baseBackoffMs: 1_000,
+  maxBackoffMs: 60_000,
+} as const;
+
+const realSleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Build a scrubber that removes a specific token value AND any Authorization
+ * header rendering from an arbitrary string. Safe to call with `undefined`
+ * token (only the generic Authorization pattern is scrubbed then).
+ *
+ * Exported for tests and for callers that log request context.
+ */
+export function makeScrubber(token: string | undefined): (text: string) => string {
+  // Escape regex metacharacters in the (opaque) token value.
+  const escaped = token ? token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : undefined;
+  return (text: string): string => {
+    let out = text;
+    // Redact `Authorization: Bearer <anything>` / `token <anything>` renderings,
+    // regardless of the concrete secret, so even an unexpected header shape is caught.
+    out = out.replace(/(authorization"?\s*[:=]\s*"?)(bearer|token)\s+[^\s"'\\]+/gi, `$1$2 ${REDACTED}`);
+    out = out.replace(/\b(bearer|token)\s+gh[po]_[A-Za-z0-9_]+/gi, `$1 ${REDACTED}`);
+    // Redact the exact token value wherever it appears verbatim.
+    if (escaped) out = out.replace(new RegExp(escaped, 'g'), REDACTED);
+    return out;
+  };
+}
+
+/** A tiny FIFO semaphore bounding the number of concurrently-running tasks. */
+class Semaphore {
+  #available: number;
+  readonly #waiters: Array<() => void> = [];
+
+  constructor(permits: number) {
+    this.#available = Math.max(1, permits);
+  }
+
+  async acquire(): Promise<void> {
+    if (this.#available > 0) {
+      this.#available -= 1;
+      return;
+    }
+    await new Promise<void>((resolve) => this.#waiters.push(resolve));
+  }
+
+  release(): void {
+    const next = this.#waiters.shift();
+    if (next) {
+      next();
+    } else {
+      this.#available += 1;
+    }
+  }
+}
+
+/** Parse `Retry-After` (delta-seconds or HTTP-date) into ms, relative to `nowMs`. */
+function parseRetryAfterMs(value: string | null, nowMs: number): number | undefined {
+  if (!value) return undefined;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
+  const dateMs = Date.parse(value);
+  return Number.isNaN(dateMs) ? undefined : Math.max(0, dateMs - nowMs);
+}
+
+/**
+ * Compute the backoff (ms) for a rate-limited response, preferring server hints:
+ *  1. `Retry-After` (seconds or date);
+ *  2. when `x-ratelimit-remaining: 0`, wait until `x-ratelimit-reset` (epoch s);
+ *  3. otherwise exponential backoff from `baseBackoffMs`.
+ * The result is clamped to `[0, maxBackoffMs]`.
+ */
+export function computeRateLimitBackoffMs(
+  headers: Headers,
+  attempt: number,
+  nowMs: number,
+  baseBackoffMs: number,
+  maxBackoffMs: number,
+): number {
+  const retryAfter = parseRetryAfterMs(headers.get('retry-after'), nowMs);
+  if (retryAfter !== undefined) return Math.min(retryAfter, maxBackoffMs);
+
+  const remaining = headers.get('x-ratelimit-remaining');
+  const reset = headers.get('x-ratelimit-reset');
+  if (remaining !== null && Number(remaining) === 0 && reset !== null) {
+    const resetMs = Number(reset) * 1000;
+    if (Number.isFinite(resetMs)) return Math.min(Math.max(0, resetMs - nowMs), maxBackoffMs);
+  }
+
+  const backoff = baseBackoffMs * 2 ** attempt;
+  return Math.min(backoff, maxBackoffMs);
+}
+
+/** True for statuses whose rate-limit semantics warrant a backoff + retry. */
+function isRateLimited(status: number): boolean {
+  return status === 429 || status === 403;
+}
+
+/**
+ * The authenticated GitHub REST client. One instance is shared across all
+ * pull/review calls so the concurrency pool is global (KTD "100 concurrent").
+ */
+export class GithubClient {
+  readonly #tokens: TokenProvider;
+  readonly #semaphore: Semaphore;
+  readonly #timeoutMs: number;
+  readonly #maxRetries: number;
+  readonly #baseBackoffMs: number;
+  readonly #maxBackoffMs: number;
+  readonly #sleep: (ms: number) => Promise<void>;
+  readonly #now: () => number;
+  readonly #fetch: typeof fetch;
+
+  constructor(tokens: TokenProvider, options: GithubClientOptions = {}) {
+    this.#tokens = tokens;
+    this.#semaphore = new Semaphore(options.maxConcurrency ?? DEFAULTS.maxConcurrency);
+    this.#timeoutMs = options.timeoutMs ?? DEFAULTS.timeoutMs;
+    this.#maxRetries = options.maxRetries ?? DEFAULTS.maxRetries;
+    this.#baseBackoffMs = options.baseBackoffMs ?? DEFAULTS.baseBackoffMs;
+    this.#maxBackoffMs = options.maxBackoffMs ?? DEFAULTS.maxBackoffMs;
+    this.#sleep = options.sleep ?? realSleep;
+    this.#now = options.now ?? Date.now;
+    this.#fetch = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  }
+
+  /**
+   * Perform a request against a GitHub API path (e.g. `/repos/o/r/pulls/1`) or
+   * an absolute `api.github.com` URL. Returns the raw {@link Response} on 2xx
+   * (the caller decodes JSON or text). Retries rate-limited responses, aborts
+   * on timeout and retries, and throws a scrubbed {@link GithubApiError} on a
+   * non-retryable/retries-exhausted non-OK response.
+   */
+  async request(path: string, options: RequestOptions = {}): Promise<Response> {
+    const token = await this.#tokens.getToken();
+    const scrub = makeScrubber(token);
+    const url = path.startsWith('http') ? path : `${GITHUB_API_BASE}${path}`;
+
+    const headers: Record<string, string> = {
+      Accept: options.accept ?? 'application/vnd.github+json',
+      'X-GitHub-Api-Version': GITHUB_API_VERSION,
+      ...options.headers,
+    };
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+
+    await this.#semaphore.acquire();
+    try {
+      return await this.#requestWithRetries(url, headers, options, scrub);
+    } finally {
+      this.#semaphore.release();
+    }
+  }
+
+  /** Convenience: request a path and decode a JSON body of type `T`. */
+  async requestJson<T>(path: string, options: RequestOptions = {}): Promise<T> {
+    const response = await this.request(path, options);
+    return (await response.json()) as T;
+  }
+
+  /** Convenience: request a path and decode a text body. */
+  async requestText(path: string, options: RequestOptions = {}): Promise<string> {
+    const response = await this.request(path, options);
+    return await response.text();
+  }
+
+  async #requestWithRetries(
+    url: string,
+    headers: Record<string, string>,
+    options: RequestOptions,
+    scrub: (text: string) => string,
+  ): Promise<Response> {
+    let lastError: unknown;
+
+    for (let attempt = 0; attempt <= this.#maxRetries; attempt += 1) {
+      const controller = new AbortController();
+      const onCallerAbort = (): void => controller.abort();
+      if (options.signal) {
+        if (options.signal.aborted) controller.abort();
+        else options.signal.addEventListener('abort', onCallerAbort, { once: true });
+      }
+      const timer = setTimeout(() => controller.abort(), this.#timeoutMs);
+
+      let response: Response;
+      try {
+        const init: RequestInit = { method: options.method ?? 'GET', headers, signal: controller.signal };
+        if (options.body !== undefined) init.body = options.body;
+        response = await this.#fetch(url, init);
+      } catch (err) {
+        // AbortError (timeout or caller abort) and network failures are retryable.
+        lastError = err;
+        clearTimeout(timer);
+        if (options.signal) options.signal.removeEventListener('abort', onCallerAbort);
+        // A caller-initiated abort must NOT be retried — surface it immediately.
+        if (options.signal?.aborted) throw this.#scrubError(err, scrub);
+        if (attempt < this.#maxRetries) {
+          await this.#sleep(this.#backoff(attempt));
+          continue;
+        }
+        throw this.#scrubError(err, scrub);
+      } finally {
+        clearTimeout(timer);
+        if (options.signal) options.signal.removeEventListener('abort', onCallerAbort);
+      }
+
+      if (response.ok) return response;
+
+      if (isRateLimited(response.status) && attempt < this.#maxRetries) {
+        const waitMs = computeRateLimitBackoffMs(
+          response.headers,
+          attempt,
+          this.#now(),
+          this.#baseBackoffMs,
+          this.#maxBackoffMs,
+        );
+        await this.#sleep(waitMs);
+        continue;
+      }
+
+      // Non-retryable, or retries exhausted: throw a scrubbed error.
+      throw await this.#httpError(response, scrub);
+    }
+
+    // Unreachable in practice (loop either returns or throws), but satisfies the
+    // type checker and guards against a mis-set maxRetries.
+    throw this.#scrubError(lastError ?? new Error('request failed'), scrub);
+  }
+
+  #backoff(attempt: number): number {
+    return Math.min(this.#baseBackoffMs * 2 ** attempt, this.#maxBackoffMs);
+  }
+
+  /** Build a scrubbed {@link GithubApiError} from a non-OK response. */
+  async #httpError(response: Response, scrub: (text: string) => string): Promise<GithubApiError> {
+    let body = '';
+    try {
+      body = await response.text();
+    } catch {
+      body = '';
+    }
+    const snippet = scrub(body).slice(0, 500);
+    const message = scrub(`GitHub API ${response.status} ${response.statusText}: ${body}`).slice(0, 600);
+    return new GithubApiError(response.status, message, snippet);
+  }
+
+  /** Scrub an arbitrary thrown value into an Error with no secret in it. */
+  #scrubError(err: unknown, scrub: (text: string) => string): Error {
+    const raw = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+    const scrubbed = new Error(scrub(raw));
+    scrubbed.name = err instanceof Error ? err.name : 'Error';
+    return scrubbed;
+  }
+}
