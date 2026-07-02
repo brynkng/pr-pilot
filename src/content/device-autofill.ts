@@ -223,37 +223,139 @@ export function findInterstitialContinue(root: ParentNode): HTMLButtonElement | 
   return candidates[0] as HTMLButtonElement;
 }
 
+/** How many settle→top-up passes to run on the split boxes, and the wait each. */
+const SPLIT_TOPUP_PASSES = 6;
+const SPLIT_SETTLE_MS = 40;
+
+/** `await`-able delay (real timer). Bounds the settle passes below. */
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 /**
- * Set an input's value and dispatch the `input` + `change` events GitHub's JS
- * (React/Catalyst controllers) listens for, so the entry is registered rather
- * than sitting as an unnoticed DOM value. Setting `input.value` is the safe DOM
- * path (never `innerHTML`).
+ * Set an input's value the way GitHub's controllers actually observe it. Uses the
+ * *native* `HTMLInputElement` value setter (Catalyst/React frameworks override the
+ * instance setter and only react to a native-set value + a real `InputEvent`),
+ * focuses the box first (segmented inputs key off focus), and dispatches
+ * `input` (`inputType: 'insertText'`) + `change`. Every access is guarded so the
+ * unit-test DOM stub (no real `HTMLInputElement`/`InputEvent`/`focus`) still works.
  */
 function fillInput(input: HTMLInputElement, value: string): void {
-  input.value = value;
-  input.dispatchEvent(new Event('input', { bubbles: true }));
+  input.focus?.();
+  let set = false;
+  try {
+    if (typeof HTMLInputElement !== 'undefined') {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      if (setter) {
+        setter.call(input, value);
+        set = true;
+      }
+    }
+  } catch {
+    // fall through to the plain assignment
+  }
+  if (!set) input.value = value;
+  const inputEvent =
+    typeof InputEvent === 'function'
+      ? new InputEvent('input', { bubbles: true, inputType: 'insertText', data: value })
+      : new Event('input', { bubbles: true });
+  input.dispatchEvent(inputEvent);
   input.dispatchEvent(new Event('change', { bubbles: true }));
 }
 
-/** Fill split boxes with one de-hyphenated char each; single field with the whole code. */
-function fillCode(inputs: HTMLInputElement[], code: string): void {
-  if (inputs.length > 1) {
-    const chars = code.replace(/-/g, '').split('');
-    inputs.forEach((input, i) => {
-      const ch = chars[i];
-      if (ch !== undefined) fillInput(input, ch);
-    });
-  } else {
-    const only = inputs[0];
-    if (only) fillInput(only, code);
+/**
+ * Fill the split single-char boxes with one de-hyphenated char each — but ONLY
+ * boxes that don't already hold their target char, so re-running this is a
+ * cheap, idempotent top-up (it never disturbs a correctly-filled box, so it
+ * won't re-trigger the controller's focus dance on those). Returns `true` when
+ * every box now matches its target char.
+ */
+function fillSplitBoxes(boxes: HTMLInputElement[], code: string): boolean {
+  const chars = code.replace(/-/g, '').split('');
+  boxes.forEach((box, i) => {
+    const ch = chars[i];
+    if (ch === undefined) return;
+    if (box.value === ch) return; // already correct — leave it be
+    fillInput(box, ch);
+  });
+  return boxes.every((box, i) => chars[i] === undefined || box.value === chars[i]);
+}
+
+/**
+ * PRIMARY split-fill: simulate a **paste** of the whole code into the first box.
+ * GitHub's segmented code input has a paste handler that reads the clipboard text,
+ * strips separators, and distributes the characters across every box THROUGH its
+ * own controller — so all boxes are set AND registered atomically. This sidesteps
+ * the per-box focus-advance race that repeatedly cleared the last box (leaving a
+ * 7/8 code that GitHub rejects). Returns whether the boxes now hold the full code.
+ *
+ * Guarded for the unit-test DOM stub (no `ClipboardEvent`/`DataTransfer`): there
+ * it dispatches nothing and simply reports "not filled", so the caller falls back
+ * to the per-box path — preserving the existing test behaviour.
+ */
+function pasteIntoFirstBox(boxes: HTMLInputElement[], code: string): boolean {
+  const first = boxes[0];
+  const chars = code.replace(/-/g, '').split('');
+  if (first && typeof ClipboardEvent === 'function' && typeof DataTransfer === 'function') {
+    try {
+      first.focus?.();
+      const data = new DataTransfer();
+      data.setData('text/plain', code); // hyphenated, as displayed — GitHub strips it
+      first.dispatchEvent(
+        new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }),
+      );
+    } catch {
+      // ignore — the completeness check below decides whether to fall back
+    }
   }
+  return boxes.every((box, i) => chars[i] === undefined || box.value === chars[i]);
 }
 
 /** The outcome of a single autofill attempt (for tests + the observer/de-dupe). */
 export type AutofillResult =
   | { action: 'filled'; clickedContinue: boolean; inputs: number }
   | { action: 'advanced-interstitial' }
+  | { action: 'failure-page' }
   | { action: 'skipped'; reason: 'no-code' | 'no-input' | 'already-done' };
+
+/** The id of the injected notice bar, so we only ever add one. */
+const NOTICE_ID = 'prnr-device-failure-notice';
+
+/**
+ * True when we're on GitHub's device-flow FAILURE page
+ * (`/login/device/failure?reason=…`). No code boxes ever render there, so the
+ * autofill should stop and explain — not arm an observer that can only time out.
+ */
+export function isFailurePage(doc: Document): boolean {
+  const path = doc.location?.pathname ?? '';
+  return path.includes('/login/device/failure');
+}
+
+/**
+ * Best-effort: drop a small, self-explanatory notice bar on the failure page so
+ * the user isn't left staring at GitHub's bare error. Safe DOM only (textContent
+ * + an inline style string; never innerHTML), de-duped by {@link NOTICE_ID}, and
+ * fully guarded — a convenience banner must never throw.
+ */
+function showFailureNotice(doc: Document): void {
+  try {
+    if (!doc.body || doc.getElementById?.(NOTICE_ID)) return;
+    const bar = doc.createElement('div');
+    bar.id = NOTICE_ID;
+    bar.setAttribute(
+      'style',
+      'position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#9a3412;color:#fff;' +
+        'padding:10px 16px;font:600 13px/1.45 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;' +
+        'text-align:center;box-shadow:0 1px 6px rgba(0,0,0,.35);',
+    );
+    bar.textContent =
+      'PR Narrative Reader — GitHub’s device page returned an error. This usually happens after ' +
+      'several rapid attempts; wait a minute, then click “Connect GitHub” again.';
+    doc.body.appendChild(bar);
+  } catch {
+    // best-effort UI — never surface an error from a convenience banner
+  }
+}
 
 /**
  * The single-attempt core: fetch the pending code and, if present/fresh, either
@@ -277,11 +379,23 @@ export async function tryAutofillDeviceCode(
       return { action: 'skipped', reason: 'already-done' };
     }
 
+    // GitHub's device FAILURE page: no code boxes will ever render here, so
+    // surface a clear notice + log instead of silently waiting/timing out.
+    if (isFailurePage(doc)) {
+      console.warn(
+        `${LOG} on GitHub device FAILURE page (${doc.location?.search ?? ''}) — the flow was ` +
+          'rejected, usually a temporary cooldown after repeated attempts. Wait a minute and click Connect again.',
+      );
+      showFailureNotice(doc);
+      return { action: 'failure-page' };
+    }
+
     const code = await fetchPendingCode(messenger);
     if (!code) {
-      console.debug(`${LOG} no pending code — skipping`);
+      console.warn(`${LOG} no pending code from service worker — skipping (not in an active connect flow, or SW didn't return it)`);
       return { action: 'skipped', reason: 'no-code' };
     }
+    console.warn(`${LOG} got pending code from service worker`);
 
     const inputs = findCodeInputs(doc);
     if (inputs.length === 0) {
@@ -290,31 +404,60 @@ export async function tryAutofillDeviceCode(
       // Gated on the pending code above so a manual visit is never auto-advanced.
       const interstitial = findInterstitialContinue(doc);
       if (interstitial) {
-        console.info(`${LOG} on interstitial — advancing via "Continue as …"`);
+        console.warn(`${LOG} on interstitial — advancing via "Continue as …"`);
         interstitial.click();
         return { action: 'advanced-interstitial' };
       }
-      console.debug(`${LOG} no code inputs and no interstitial Continue yet — waiting`);
+      console.warn(`${LOG} no code inputs and no interstitial Continue yet — waiting`);
       return { action: 'skipped', reason: 'no-input' };
     }
 
-    console.info(`${LOG} found ${inputs.length} code input(s) — filling`);
-    fillCode(inputs, code);
-
-    // Mark done BEFORE clicking: clicking Continue navigates/reloads, and even if
-    // it does not we must never re-fill on a subsequent observer fire.
+    console.warn(`${LOG} found ${inputs.length} code input(s) — filling`);
+    // Commit to filling THIS document once: set the de-dupe flag BEFORE the async
+    // settle loop so a concurrent observer/turbo re-fire cannot double-fill.
     flag?.setAttribute(DONE_ATTR, '1');
-    console.debug(`${LOG} filled ${inputs.length} input(s)`);
 
-    // Advance the form — but NEVER click Authorize. If only an Authorize button is
-    // present we stop here and leave the conscious grant to the user.
-    const button = findContinueButton(doc);
+    let complete: boolean;
+    if (inputs.length > 1) {
+      // Segmented boxes. PRIMARY: paste the whole code into the first box — the
+      // OTP paste handler distributes AND registers every char atomically through
+      // its own controller, avoiding the per-box focus-advance race that kept
+      // clearing the LAST box (leaving a 7/8 code GitHub rejects). FALLBACK:
+      // per-box typing. Then a few settle passes re-query (elements may be
+      // replaced on re-render) and re-apply until the whole code is present.
+      const targetFull = code.replace(/-/g, '');
+      let boxes = inputs;
+      if (!pasteIntoFirstBox(boxes, code)) fillSplitBoxes(boxes, code);
+      for (let pass = 0; pass < SPLIT_TOPUP_PASSES; pass += 1) {
+        await delay(SPLIT_SETTLE_MS);
+        const fresh = findSplitCodeInputs(doc);
+        if (fresh.length >= 2) boxes = fresh;
+        if (boxes.map((b) => b.value).join('') === targetFull.slice(0, boxes.length)) break;
+        if (!pasteIntoFirstBox(boxes, code)) fillSplitBoxes(boxes, code);
+      }
+      complete = boxes.map((b) => b.value).join('') === targetFull.slice(0, boxes.length);
+      console.warn(
+        complete
+          ? `${LOG} filled all ${boxes.length} boxes (paste)`
+          : `${LOG} could NOT fully fill boxes — left for manual entry (type the last char)`,
+      );
+    } else {
+      const only = inputs[0];
+      if (only) fillInput(only, code);
+      complete = true; // single field — nothing to segment-verify
+      console.warn(`${LOG} filled single code field`);
+    }
+
+    // Advance the form — but NEVER click Authorize, and never submit a PARTIAL
+    // code. If only an Authorize button is present, or the code isn't fully in,
+    // we stop and leave the next (conscious) step to the user.
+    const button = complete ? findContinueButton(doc) : undefined;
     if (button) {
       button.click();
-      console.info(`${LOG} clicked Continue`);
+      console.warn(`${LOG} clicked Continue`);
       return { action: 'filled', clickedContinue: true, inputs: inputs.length };
     }
-    console.debug(`${LOG} no Continue button (some layouts auto-submit on last char)`);
+    console.warn(`${LOG} did not click Continue (partial code or no Continue button)`);
     return { action: 'filled', clickedContinue: false, inputs: inputs.length };
   } catch {
     // Graceful degradation: the options page still shows the code for manual
@@ -356,8 +499,8 @@ export function installDeviceAutofill(
 
   const attempt = (): void => {
     void tryAutofillDeviceCode(ctx.document, messenger).then((result) => {
-      // Once the code is filled we are done on this document — stop observing.
-      if (result.action === 'filled') teardownObserver();
+      // Once filled — or on a terminal failure page — we're done here; stop observing.
+      if (result.action === 'filled' || result.action === 'failure-page') teardownObserver();
     });
   };
 
@@ -377,9 +520,9 @@ export function installDeviceAutofill(
       MutationObserver;
     observer = new ObserverCtor(() => attempt());
     observer.observe(ctx.document, { childList: true, subtree: true });
-    console.debug(`${LOG} observer armed (waiting for inputs/interstitial)`);
+    console.warn(`${LOG} observer armed (waiting for inputs/interstitial)`);
     timeoutId = ctx.window.setTimeout(() => {
-      console.debug(`${LOG} observer timeout — giving up`);
+      console.warn(`${LOG} observer timeout — giving up`);
       teardownObserver();
     }, OBSERVE_TIMEOUT_MS);
   };
@@ -391,7 +534,10 @@ export function installDeviceAutofill(
       teardownObserver();
       return;
     }
-    if (result.action === 'skipped' && result.reason === 'no-code') return; // manual visit
+    // Terminal (failure page) or a manual visit (no pending code): nothing will
+    // render, so don't arm the observer.
+    if (result.action === 'failure-page') return;
+    if (result.action === 'skipped' && result.reason === 'no-code') return;
     // 'no-input' (boxes/interstitial not there yet) or 'advanced-interstitial'
     // (the code page is loading) — watch for the elements to appear.
     armObserver();
@@ -409,5 +555,6 @@ export function installDeviceAutofill(
 
 // Bootstrap when running as a real content script (no-op under Node/tests).
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  console.warn(`${LOG} content script loaded @ ${location.href}`);
   installDeviceAutofill();
 }

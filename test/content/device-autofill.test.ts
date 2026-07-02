@@ -29,6 +29,7 @@ import {
   findInterstitialContinue,
   findSplitCodeInputs,
   installDeviceAutofill,
+  isFailurePage,
   tryAutofillDeviceCode,
   type DeviceCodeMessenger,
 } from '../../src/content/device-autofill.js';
@@ -543,6 +544,85 @@ describe('tryAutofillDeviceCode — interstitial', () => {
     expect(result).toEqual({ action: 'skipped', reason: 'no-input' });
     const submits = doc.querySelectorAll('input[type="submit"]') as FakeNode[];
     expect(submits.every((s) => s.clicks === 0)).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// tryAutofillDeviceCode — GitHub device FAILURE page
+// ---------------------------------------------------------------------------
+
+describe('device failure page', () => {
+  it('isFailurePage matches only the /login/device/failure path', () => {
+    expect(
+      isFailurePage({ location: { pathname: '/login/device/failure' } } as unknown as Document),
+    ).toBe(true);
+    expect(isFailurePage({ location: { pathname: '/login/device' } } as unknown as Document)).toBe(
+      false,
+    );
+    expect(isFailurePage({} as unknown as Document)).toBe(false);
+  });
+
+  it('stops on the failure page: returns failure-page, never fills or clicks', async () => {
+    const root = codePage({ splitInputs: 8 }); // even if boxes exist, we must bail first
+    const doc = new FakeDeviceDocument(root);
+    (doc as unknown as { location: { pathname: string; search: string } }).location = {
+      pathname: '/login/device/failure',
+      search: '?reason=not_found',
+    };
+
+    const result = await tryAutofillDeviceCode(doc as unknown as Document, messengerFor('WDJB-MJHT'));
+
+    expect(result).toEqual({ action: 'failure-page' });
+    const inputs = root.querySelectorAll('input[id^="user-code-"]') as FakeNode[];
+    expect(inputs.every((i) => i.value === '')).toBe(true);
+    expect((doc.querySelector('input[type="submit"]') as FakeNode).clicks).toBe(0);
+  });
+
+  it('injects a single de-duped notice bar on the failure page', async () => {
+    const appended: Array<{ id?: string; textContent?: unknown }> = [];
+    const byId: Record<string, unknown> = {};
+    const fakeDoc = {
+      documentElement: new FakeNode('html'),
+      location: { pathname: '/login/device/failure', search: '?reason=not_found' },
+      body: {
+        appendChild: (el: { id?: string; textContent?: unknown }) => {
+          appended.push(el);
+          if (el.id) byId[el.id] = el;
+        },
+      },
+      getElementById: (id: string) => byId[id] ?? null,
+      createElement: () => new FakeNode('div'),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    };
+
+    await tryAutofillDeviceCode(fakeDoc as unknown as Document, messengerFor('WDJB-MJHT'));
+    await tryAutofillDeviceCode(fakeDoc as unknown as Document, messengerFor('WDJB-MJHT'));
+
+    expect(appended).toHaveLength(1);
+    expect(appended[0]?.id).toBe('prnr-device-failure-notice');
+    expect(String(appended[0]?.textContent)).toContain('GitHub');
+  });
+
+  it('does NOT arm an observer on the failure page', async () => {
+    const root = new FakeNode('div');
+    const doc = new FakeDeviceDocument(root);
+    (doc as unknown as { location: { pathname: string; search: string } }).location = {
+      pathname: '/login/device/failure',
+      search: '?reason=not_found',
+    };
+    const win = new FakeDeviceWindow();
+
+    const dispose = installDeviceAutofill(
+      { window: win as unknown as Window, document: doc as unknown as Document },
+      messengerFor('WDJB-MJHT'),
+    );
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(FakeMutationObserver.live.size).toBe(0);
+    expect(win.pendingTimerCount()).toBe(0);
+    dispose();
   });
 });
 
