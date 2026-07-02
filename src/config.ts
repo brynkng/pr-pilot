@@ -26,7 +26,7 @@
  * empty, the options page's Client ID field is used instead (see
  * {@link resolveClientId}).
  */
-export const GITHUB_OAUTH_CLIENT_ID = '' as const;
+export const GITHUB_OAUTH_CLIENT_ID = 'Ov23liVIbjQUkbLXje1h' as const;
 
 /**
  * The baked-in **GitHub App slug** — the app's handle in its install URL,
