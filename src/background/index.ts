@@ -25,6 +25,11 @@ import browser from 'webextension-polyfill';
 import { PatTokenProvider } from './github/auth.js';
 import { GithubClient } from './github/client.js';
 import { fetchRawPrData, type RawPrData } from './github/pulls.js';
+import {
+  submitVerdictReview,
+  type SubmitVerdictReviewParams,
+  type SubmitVerdictReviewResult,
+} from './github/reviews.js';
 import { analyzeInOffscreen } from './offscreen-host.js';
 import {
   isContentToSwRequest,
@@ -33,9 +38,11 @@ import {
   type GetReviewStateResponse,
   type PrCoordinates,
   type SaveReviewStateResponse,
+  type SubmitReviewRequest,
+  type SubmitReviewResponse,
 } from './messages.js';
 import { loadReviewState, saveReviewState } from '../storage/state.js';
-import type { NarrativeManifest } from '../manifest-model/schema.js';
+import type { NarrativeManifest, ReviewVerdict } from '../manifest-model/schema.js';
 import type { AnalysisInput } from '../analysis/types.js';
 
 /**
@@ -46,18 +53,30 @@ import type { AnalysisInput } from '../analysis/types.js';
  * `RawPrData` is structurally identical to `AnalysisInput`, so it is forwarded to
  * the offscreen document directly (the `satisfies` makes the handoff explicit).
  */
+/**
+ * The service worker's injectable dependencies: GitHub fetch, offscreen analyze,
+ * client construction, and (U7) review submission. Tests inject fakes so the
+ * orchestration is driven without a real network or offscreen document.
+ */
+export interface SwDeps {
+  fetchRawPrData: (
+    client: GithubClient,
+    owner: string,
+    repo: string,
+    number: number,
+  ) => Promise<RawPrData>;
+  analyze: (input: AnalysisInput) => Promise<NarrativeManifest>;
+  createClient: () => GithubClient;
+  /** Submit recorded verdicts as ONE batched review (U7). */
+  submitReview: (
+    client: GithubClient,
+    params: SubmitVerdictReviewParams,
+  ) => Promise<SubmitVerdictReviewResult>;
+}
+
 export async function buildManifest(
   coordinates: PrCoordinates,
-  deps: {
-    fetchRawPrData: (
-      client: GithubClient,
-      owner: string,
-      repo: string,
-      number: number,
-    ) => Promise<RawPrData>;
-    analyze: (input: AnalysisInput) => Promise<NarrativeManifest>;
-    createClient: () => GithubClient;
-  },
+  deps: SwDeps,
 ): Promise<NarrativeManifest> {
   const client = deps.createClient();
   const raw = await deps.fetchRawPrData(
@@ -70,13 +89,47 @@ export async function buildManifest(
   return deps.analyze(input);
 }
 
-/** Production dependency wiring for {@link buildManifest}. */
-function productionDeps(): Parameters<typeof buildManifest>[1] {
+/** Production dependency wiring for the service-worker orchestration. */
+function productionDeps(): SwDeps {
   return {
     fetchRawPrData,
     analyze: (input) => analyzeInOffscreen(input),
     createClient: () => new GithubClient(new PatTokenProvider()),
+    submitReview: (client, params) => submitVerdictReview(client, params),
   };
+}
+
+/**
+ * U7 orchestration: submit the recorded verdicts as ONE batched GitHub review.
+ * Split out (and exported) so tests can drive it with injected github fakes.
+ *
+ * The SW is stateless, so it re-fetches the PR's raw files (for their diff
+ * patches) rather than holding the manifest. Anchoring maps each verdict's chunk
+ * to a file path via the `chunkPaths` the content script sent (built from the
+ * manifest it rendered), then to that file's first hunk line (or file-level).
+ * {@link submitVerdictReview} handles HEAD revalidation and verdict-preserving
+ * failure recovery — this wrapper only assembles its inputs.
+ */
+export async function submitReviewForRequest(
+  request: SubmitReviewRequest,
+  deps: SwDeps,
+): Promise<SubmitVerdictReviewResult> {
+  const client = deps.createClient();
+  const raw = await deps.fetchRawPrData(
+    client,
+    request.pr.owner,
+    request.pr.repo,
+    request.pr.number,
+  );
+  const chunkPaths = request.chunkPaths;
+  const params: SubmitVerdictReviewParams = {
+    pr: request.pr,
+    verdicts: request.verdicts,
+    files: raw.files,
+    chunkPath: (verdict: ReviewVerdict) => chunkPaths[verdict.chunkId],
+  };
+  if (request.body !== undefined) params.body = request.body;
+  return deps.submitReview(client, params);
 }
 
 /**
@@ -86,8 +139,13 @@ function productionDeps(): Parameters<typeof buildManifest>[1] {
  */
 export async function handleRequest(
   request: ContentToSwRequest,
-  deps: Parameters<typeof buildManifest>[1] = productionDeps(),
-): Promise<GetManifestResponse | GetReviewStateResponse | SaveReviewStateResponse> {
+  deps: SwDeps = productionDeps(),
+): Promise<
+  | GetManifestResponse
+  | GetReviewStateResponse
+  | SaveReviewStateResponse
+  | SubmitReviewResponse
+> {
   try {
     switch (request.type) {
       case 'pr-narrative-reader/get-manifest': {
@@ -102,6 +160,13 @@ export async function handleRequest(
         await saveReviewState(request.pr, { verdicts: request.verdicts });
         return { ok: true };
       }
+      case 'pr-narrative-reader/submit-review': {
+        // submitVerdictReview never throws for an expected failure — it returns a
+        // typed result that preserves verdicts (head-moved / failed). An
+        // UNEXPECTED throw still lands in the catch below as { ok:false }.
+        const result = await submitReviewForRequest(request, deps);
+        return { ok: true, result };
+      }
     }
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -113,9 +178,7 @@ export async function handleRequest(
  * (top level) so an evicted SW that is woken by a message still handles it.
  * Returns `true` if a listener was attached (a messaging context is present).
  */
-export function registerMessageListener(
-  deps: Parameters<typeof buildManifest>[1] = productionDeps(),
-): boolean {
+export function registerMessageListener(deps: SwDeps = productionDeps()): boolean {
   const onMessage = browser.runtime?.onMessage;
   if (!onMessage?.addListener) return false;
 

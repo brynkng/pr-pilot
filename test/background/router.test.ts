@@ -12,15 +12,17 @@ import { describe, expect, it, vi } from 'vitest';
 // The real webextension-polyfill throws at import unless chrome.runtime.id is
 // set; mock it with a lazy delegate to whatever chrome the test installs.
 vi.mock('webextension-polyfill', () => import('../_polyfill-mock.js'));
-import { buildManifest, handleRequest } from '../../src/background/index.js';
+import { buildManifest, handleRequest, type SwDeps } from '../../src/background/index.js';
 import {
   GET_MANIFEST,
   GET_REVIEW_STATE,
   SAVE_REVIEW_STATE,
+  SUBMIT_REVIEW,
   type ContentToSwRequest,
 } from '../../src/background/messages.js';
 import type { RawPrData } from '../../src/background/github/pulls.js';
 import type { GithubClient } from '../../src/background/github/client.js';
+import type { SubmitVerdictReviewParams } from '../../src/background/github/reviews.js';
 import type { NarrativeManifest, PullRequestRef } from '../../src/manifest-model/schema.js';
 import type { AnalysisInput } from '../../src/analysis/types.js';
 import { FakeStorageArea, installChromeStorage, uninstallChrome } from './github/helpers.js';
@@ -50,11 +52,11 @@ function manifestFor(pr: PullRequestRef): NarrativeManifest {
 
 /** Deps wiring a fake github fetch + a fake offscreen analyze. */
 function fakeDeps(): {
-  deps: Parameters<typeof buildManifest>[1];
+  deps: SwDeps;
   seen: { fetched: number; analyzed: AnalysisInput[] };
 } {
   const seen = { fetched: 0, analyzed: [] as AnalysisInput[] };
-  const deps: Parameters<typeof buildManifest>[1] = {
+  const deps: SwDeps = {
     fetchRawPrData: async () => {
       seen.fetched += 1;
       return rawPrData();
@@ -64,6 +66,11 @@ function fakeDeps(): {
       return manifestFor(inputArg.pr);
     },
     createClient: () => ({}) as unknown as GithubClient,
+    // U7 submit is exercised by the reviews suite; the U2 router tests never
+    // dispatch a submit-review, so a throwing stub asserts it is not called here.
+    submitReview: async () => {
+      throw new Error('submitReview not expected in this test');
+    },
   };
   return { deps, seen };
 }
@@ -103,12 +110,15 @@ describe('handleRequest (content↔SW round-trip)', () => {
   });
 
   it('returns { ok:false } (never throws) when the pipeline fails', async () => {
-    const deps: Parameters<typeof buildManifest>[1] = {
+    const deps: SwDeps = {
       fetchRawPrData: async () => {
         throw new Error('403 rate limited');
       },
       analyze: async () => manifestFor(PR),
       createClient: () => ({}) as unknown as GithubClient,
+      submitReview: async () => {
+        throw new Error('submitReview not expected in this test');
+      },
     };
     const response = await handleRequest(
       { type: GET_MANIFEST, target: 'sw', coordinates: { owner: 'o', repo: 'r', number: 1 } },
@@ -140,5 +150,58 @@ describe('handleRequest (content↔SW round-trip)', () => {
       expect(getResp.state.verdicts).toHaveLength(1);
       expect(getResp.state.verdicts[0]?.chunkId).toBe('c1');
     }
+  });
+
+  it('routes a submit-review request: fetches file patches + resolves chunk paths (U7)', async () => {
+    const seenParams: SubmitVerdictReviewParams[] = [];
+    const deps: SwDeps = {
+      fetchRawPrData: async () => rawPrData(), // provides files (with patches) for anchoring
+      analyze: async () => manifestFor(PR),
+      createClient: () => ({}) as unknown as GithubClient,
+      submitReview: async (_client, params) => {
+        seenParams.push(params);
+        return { status: 'submitted', review: { id: 7, htmlUrl: 'u' }, event: 'COMMENT', commitId: PR.headSha, anchored: [] };
+      },
+    };
+
+    const response = await handleRequest(
+      {
+        type: SUBMIT_REVIEW,
+        target: 'sw',
+        pr: PR,
+        verdicts: [{ chunkId: 'c1', chunkContentHash: 'h', kind: 'comment', note: 'n' }],
+        chunkPaths: { c1: 'src/index.ts' },
+      },
+      deps,
+    );
+
+    expect(response.ok).toBe(true);
+    if (response.ok && 'result' in response) expect(response.result.status).toBe('submitted');
+    // The SW forwarded the fetched files (for hunk anchoring) and a working
+    // chunkId→path resolver built from the request's chunkPaths.
+    expect(seenParams).toHaveLength(1);
+    expect(seenParams[0]?.files[0]?.path).toBe('src/index.ts');
+    expect(
+      seenParams[0]?.chunkPath?.({ chunkId: 'c1', chunkContentHash: 'h', kind: 'comment' }),
+    ).toBe('src/index.ts');
+  });
+
+  it('returns { ok:false } (never throws) when submit fetch fails', async () => {
+    const deps: SwDeps = {
+      fetchRawPrData: async () => {
+        throw new Error('network down');
+      },
+      analyze: async () => manifestFor(PR),
+      createClient: () => ({}) as unknown as GithubClient,
+      submitReview: async () => {
+        throw new Error('should not reach submit');
+      },
+    };
+    const response = await handleRequest(
+      { type: SUBMIT_REVIEW, target: 'sw', pr: PR, verdicts: [], chunkPaths: {} },
+      deps,
+    );
+    expect(response.ok).toBe(false);
+    if (!response.ok) expect(response.error).toMatch(/network down/);
   });
 });

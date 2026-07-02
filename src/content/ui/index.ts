@@ -15,3 +15,12 @@ export {
   READER_PART,
 } from './view.js';
 export type { OrderMode } from './model.js';
+export {
+  mountVerdicts,
+  makeVerdictMessenger,
+  VerdictController,
+  VERDICT_PANEL_PART,
+  VERDICT_CHUNK_ATTR,
+  VERDICT_KIND_ATTR,
+} from './verdicts.js';
+export type { VerdictMessenger, ReaderHandle } from './verdicts.js';

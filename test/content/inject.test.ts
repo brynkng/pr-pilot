@@ -16,6 +16,7 @@ import { describe, expect, it, vi } from 'vitest';
 vi.mock('webextension-polyfill', () => import('../_polyfill-mock.js'));
 import {
   OVERLAY_HOST_ID,
+  attachVerdictSync,
   detectCoordinates,
   ensureOverlayHost,
   installMountLifecycle,
@@ -27,7 +28,21 @@ import {
 } from '../../src/content/inject.js';
 import type { GetManifestResponse } from '../../src/background/messages.js';
 import type { NarrativeManifest } from '../../src/manifest-model/schema.js';
-import { FakeDocument, FakeWindow, type FakeShadowRoot } from './_dom.js';
+import { VERDICT_PANEL_PART, type VerdictMessenger } from '../../src/content/ui/verdicts.js';
+import { FakeDocument, FakeWindow, type FakeElement, type FakeShadowRoot } from './_dom.js';
+import { findByAttr } from './ui/_render.js';
+
+/** A no-op verdict messenger for renderManifest mounting assertions. */
+function noopVerdictMessenger(): VerdictMessenger {
+  return {
+    async saveState() {
+      return { ok: true };
+    },
+    async submitReview() {
+      return { ok: true, result: { status: 'submitted', review: { id: 1, htmlUrl: 'u' }, event: 'COMMENT', commitId: 'x', anchored: [] } };
+    },
+  };
+}
 
 /** A manifest the mocked SW returns. */
 function manifest(): NarrativeManifest {
@@ -133,6 +148,41 @@ describe('renderManifest (U6 Reader UI seam)', () => {
     expect(text).toContain('octocat/hello-world #42');
     expect(text).toContain('Entry point'); // chunk title
     expect(text).toContain('src/index.ts'); // chunk path
+  });
+
+  it('also mounts the U7 verdict panel alongside the reader (both in the shadow root)', () => {
+    const doc = new FakeDocument();
+    const host = doc.createElement('div');
+    const root = host.attachShadow({ mode: 'open' }) as unknown as FakeShadowRoot;
+
+    renderManifest(root as unknown as ShadowRoot, manifest(), noopVerdictMessenger());
+    // The verdict panel (U7) renders as its own part, for the current chunk.
+    const parts = findByAttr(root as unknown as FakeElement, 'part', VERDICT_PANEL_PART);
+    expect(parts.length).toBeGreaterThanOrEqual(1);
+    // And the reader is still present (its header text renders).
+    expect(root.collectText()).toContain('Your verdict for this chunk');
+    expect(root.collectText()).toContain('PR Narrative Reader');
+  });
+});
+
+describe('attachVerdictSync (U6 attach — no restructure)', () => {
+  it('wraps reader navigation so the verdict panel re-renders after each move', () => {
+    let renders = 0;
+    // A minimal reader-like object with a navigation method + currentChunkId.
+    const reader = {
+      currentChunkId: 'a' as string | undefined,
+      next(): string {
+        this.currentChunkId = 'b';
+        return 'moved';
+      },
+    };
+    attachVerdictSync(reader, () => {
+      renders += 1;
+    });
+    const ret = reader.next(); // wrapped: runs original, then the onRender hook
+    expect(ret).toBe('moved'); // original return value preserved
+    expect(reader.currentChunkId).toBe('b'); // original side-effect preserved
+    expect(renders).toBe(1); // the verdict panel was nudged to re-render
   });
 });
 

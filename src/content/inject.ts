@@ -27,7 +27,13 @@ import {
   type PrCoordinates,
 } from '../background/messages.js';
 import type { NarrativeManifest } from '../manifest-model/schema.js';
-import { mountReader } from './ui/index.js';
+import {
+  mountReader,
+  mountVerdicts,
+  makeVerdictMessenger,
+  type ReaderHandle,
+  type VerdictMessenger,
+} from './ui/index.js';
 
 /** The id of the shadow-DOM host element the overlay mounts into. */
 export const OVERLAY_HOST_ID = 'pr-narrative-reader-root';
@@ -83,23 +89,76 @@ export function prKey(coords: { owner: string; repo: string; number: number }): 
 // The U6 render seam
 // ---------------------------------------------------------------------------
 
+/** The navigation methods a {@link ReaderController} exposes that re-render it. */
+const READER_NAV_METHODS = [
+  'next',
+  'prev',
+  'skipToNextImportant',
+  'selectChunk',
+  'toggleOrder',
+  'toggleCurrentReviewed',
+] as const;
+
 /**
- * SEAM for U6. Given the overlay's shadow-DOM container and a built manifest,
- * render the navigable Reader UI: linear walk + skip-to-important over the ranked
- * sequence, per-chunk why-panel, provenance badges, collapsed noise, and the
- * causal/commit order toggle — keyboard-first (plan §U6, R10/R11/R3/R5/R9). The
- * SIGNATURE is the contract kept from U2; the body now delegates to the Reader
- * controller under `./ui/`.
+ * ATTACH (no U6 restructure): augment a reader controller so that after each of
+ * its navigation re-renders it also nudges the verdict panel to re-render for the
+ * new current chunk. We wrap the controller's public navigation methods on the
+ * instance — U6's source is untouched; the reader simply gains an "after render"
+ * side-effect the U7 panel subscribes to.
+ */
+export function attachVerdictSync(reader: ReaderHandle, onRender: () => void): void {
+  const instance = reader as unknown as Record<string, unknown>;
+  for (const name of READER_NAV_METHODS) {
+    const original = instance[name];
+    if (typeof original !== 'function') continue;
+    const bound = (original as (...args: unknown[]) => unknown).bind(reader);
+    instance[name] = (...args: unknown[]): unknown => {
+      const result = bound(...args);
+      onRender();
+      return result;
+    };
+  }
+}
+
+/**
+ * SEAM for U6 + U7. Given the overlay's shadow-DOM container and a built
+ * manifest, render the navigable Reader UI (linear walk + skip-to-important,
+ * per-chunk why-panel, provenance badges, collapsed noise, causal/commit toggle —
+ * keyboard-first, plan §U6) AND the U7 verdict-capture panel (approve /
+ * request-changes / comment + note, batched submit).
+ *
+ * Layout: the reader and the verdict panel each own a CHILD container of the
+ * shadow root, so the reader's `replaceChildren()` re-renders never wipe the
+ * verdict panel (and vice-versa). The verdict panel attaches to the reader via
+ * its `currentChunkId` and follows navigation through {@link attachVerdictSync} —
+ * U6 is not restructured.
  *
  * SECURITY (enforced from U2): all PR-derived strings render via `textContent` /
- * safe DOM APIs — never `innerHTML` with unescaped PR content (KTD, U6). The
+ * safe DOM APIs — never `innerHTML` with unescaped PR content (KTD, U6/U7). The
  * `./ui/` modules uphold this; `renderManifest` merely mounts them.
  */
-export function renderManifest(container: ShadowRoot | HTMLElement, manifest: NarrativeManifest): void {
-  // `mountReader` clears the container and paints the Reader; it returns the
-  // controller, which exposes the current-chunk id + per-chunk hook that U7's
-  // verdict controls attach to (see `content/ui/reader.ts`).
-  mountReader(container, manifest);
+export function renderManifest(
+  container: ShadowRoot | HTMLElement,
+  manifest: NarrativeManifest,
+  messenger: VerdictMessenger = defaultVerdictMessenger(),
+): void {
+  const doc = container.ownerDocument ?? document;
+  container.replaceChildren();
+
+  // Two sibling sub-containers so reader/verdict re-renders don't clobber each other.
+  const readerHost = doc.createElement('div');
+  readerHost.setAttribute('part', 'reader-host');
+  const verdictHost = doc.createElement('div');
+  verdictHost.setAttribute('part', 'verdict-host');
+  container.appendChild(readerHost);
+  container.appendChild(verdictHost);
+
+  // `mountReader` paints the Reader and returns the controller (a ReaderHandle:
+  // exposes currentChunkId + the per-chunk hook the verdict panel reads).
+  const reader = mountReader(readerHost, manifest);
+  const verdicts = mountVerdicts(verdictHost, manifest, reader, messenger);
+  // Keep the verdict panel in sync as the reader navigates (keyboard + mouse).
+  attachVerdictSync(reader, () => verdicts.onReaderRender());
 }
 
 /** Render a lightweight status line (loading / error) into the container. */
@@ -127,6 +186,15 @@ function defaultMessenger(): ContentMessenger {
     sendMessage: (message) =>
       browser.runtime.sendMessage(message) as Promise<GetManifestResponse>,
   };
+}
+
+/**
+ * Default U7 verdict messenger — save-state + submit-review relayed to the SW via
+ * `browser.runtime.sendMessage` (KTD1/KTD2: the content script never touches
+ * GitHub or the token). Built from the same transport `defaultMessenger` uses.
+ */
+function defaultVerdictMessenger(): VerdictMessenger {
+  return makeVerdictMessenger((message) => browser.runtime.sendMessage(message));
 }
 
 /**
@@ -168,6 +236,7 @@ function attachShadow(host: Element): ShadowRoot {
 export async function mountOverlay(
   ctx: { location: Location; document: Document } = { location, document },
   messenger: ContentMessenger = defaultMessenger(),
+  verdictMessenger: VerdictMessenger = defaultVerdictMessenger(),
 ): Promise<boolean> {
   const coords = detectCoordinates(ctx.location, ctx.document);
   if (!coords) return false;
@@ -181,7 +250,7 @@ export async function mountOverlay(
     const request: GetManifestRequest = { type: GET_MANIFEST, target: 'sw', coordinates: coords };
     const response = await messenger.sendMessage(request);
     if (response.ok) {
-      renderManifest(root, response.manifest);
+      renderManifest(root, response.manifest, verdictMessenger);
     } else {
       renderStatus(root, `PR Narrative Reader could not analyze this PR: ${response.error}`);
     }
