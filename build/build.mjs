@@ -130,27 +130,53 @@ await esbuild.build({
 });
 
 /**
- * 5. Bundle the extension-context entries: the service worker, the content
- * script, and the options page. These import `webextension-polyfill` (pure JS —
- * no WASM), and the SW imports the SW↔offscreen contract from the light
- * `offscreen/contract.ts` (NOT `offscreen/index.ts`), so none of them drag in
- * the tree-sitter/ast-grep WASM graph — only the offscreen bundle does.
+ * 5a. Bundle the ES-module entries: the service worker and the options page.
+ * Both are loaded AS modules — the manifest declares `"background": { …, "type":
+ * "module" }` and `options/index.html` uses `<script type="module">` — so ESM is
+ * correct here (and required if they use `import`/`export`). They import
+ * `webextension-polyfill` (pure JS — no WASM), and the SW imports the
+ * SW↔offscreen contract from the light `offscreen/contract.ts` (NOT
+ * `offscreen/index.ts`), so neither drags in the tree-sitter/ast-grep WASM graph.
  */
-const entryBundles = [
+const moduleEntries = [
   { in: 'src/background/index.ts', out: resolve(backgroundDistDir, 'index.js') },
-  { in: 'src/content/inject.ts', out: resolve(contentDistDir, 'inject.js') },
-  // The device-page autofill content script (zero-typing connect) — matched to
-  // github.com/login/device* in the manifests, emitted as content/device-autofill.js.
-  { in: 'src/content/device-autofill.ts', out: resolve(contentDistDir, 'device-autofill.js') },
   { in: 'src/options/index.ts', out: resolve(optionsDistDir, 'index.js') },
 ];
 
-for (const bundle of entryBundles) {
+for (const bundle of moduleEntries) {
   await esbuild.build({
     entryPoints: [resolve(projectRoot, bundle.in)],
     outfile: bundle.out,
     bundle: true,
     format: 'esm',
+    platform: 'browser',
+    target: 'es2022',
+    logLevel: 'info',
+  });
+}
+
+/**
+ * 5b. Bundle the content scripts as IIFEs — NOT ESM. Content scripts injected via
+ * the manifest's `content_scripts` run as CLASSIC scripts: a top-level
+ * `import`/`export` is a fatal `Uncaught SyntaxError: Unexpected token 'export'`
+ * at load, and the whole script never runs. Both scripts `export` helpers for
+ * their unit tests, so an ESM bundle emits a top-level `export {}` and fails to
+ * load. An IIFE is self-contained (side effects only), which is exactly what a
+ * content script needs.
+ */
+const contentScripts = [
+  { in: 'src/content/inject.ts', out: resolve(contentDistDir, 'inject.js') },
+  // The device-page autofill content script (zero-typing connect) — matched to
+  // github.com/login/device* in the manifests, emitted as content/device-autofill.js.
+  { in: 'src/content/device-autofill.ts', out: resolve(contentDistDir, 'device-autofill.js') },
+];
+
+for (const bundle of contentScripts) {
+  await esbuild.build({
+    entryPoints: [resolve(projectRoot, bundle.in)],
+    outfile: bundle.out,
+    bundle: true,
+    format: 'iife',
     platform: 'browser',
     target: 'es2022',
     logLevel: 'info',
