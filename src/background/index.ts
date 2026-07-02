@@ -30,17 +30,31 @@ import {
   type SubmitVerdictReviewParams,
   type SubmitVerdictReviewResult,
 } from './github/reviews.js';
+import {
+  pollForAccessToken,
+  requestDeviceCode,
+  type PollResult,
+  type RequestDeviceCodeResult,
+} from './github/device-flow.js';
 import { analyzeInOffscreen } from './offscreen-host.js';
 import {
   isContentToSwRequest,
+  isOptionsToSwRequest,
   type ContentToSwRequest,
+  type DeviceFlowStatus,
+  type GetAuthStateResponse,
+  type GetDeviceFlowStatusResponse,
   type GetManifestResponse,
   type GetReviewStateResponse,
+  type OptionsToSwRequest,
   type PrCoordinates,
   type SaveReviewStateResponse,
+  type StartDeviceFlowRequest,
+  type StartDeviceFlowResponse,
   type SubmitReviewRequest,
   type SubmitReviewResponse,
 } from './messages.js';
+import { resolveClientId } from '../config.js';
 import { loadReviewState, saveReviewState } from '../storage/state.js';
 import type { NarrativeManifest, ReviewVerdict } from '../manifest-model/schema.js';
 import type { AnalysisInput } from '../analysis/types.js';
@@ -72,6 +86,35 @@ export interface SwDeps {
     client: GithubClient,
     params: SubmitVerdictReviewParams,
   ) => Promise<SubmitVerdictReviewResult>;
+  /**
+   * Device Flow (sign-in) collaborators; injectable so tests avoid real HTTP.
+   * Optional so the content→SW orchestration tests (which never touch sign-in)
+   * need not construct it; the options handlers resolve production deps when it
+   * is absent (see {@link resolveDeviceFlowDeps}).
+   */
+  deviceFlow?: DeviceFlowDeps;
+}
+
+/**
+ * The Device Flow collaborators the SW orchestrates: resolve the client id,
+ * request a device code, poll for the token, and the token provider the poll
+ * persists into (the SAME store the reader's {@link TokenProvider} reads).
+ */
+export interface DeviceFlowDeps {
+  /** Resolve the effective client id (options override, else baked-in). */
+  resolveClientId: () => Promise<string | undefined>;
+  /** Request a device + user code from GitHub. */
+  requestDeviceCode: (clientId: string) => Promise<RequestDeviceCodeResult>;
+  /** Poll GitHub for the access token; persists it on success. */
+  pollForAccessToken: (args: {
+    clientId: string;
+    deviceCode: string;
+    interval: number;
+    expiresIn: number;
+    signal: AbortSignal;
+  }) => Promise<PollResult>;
+  /** Provider used to report connection state (a token is stored). */
+  tokenProvider: PatTokenProvider;
 }
 
 export async function buildManifest(
@@ -89,14 +132,177 @@ export async function buildManifest(
   return deps.analyze(input);
 }
 
+/**
+ * Production Device Flow collaborators (real GitHub HTTP + storage). The token
+ * provider is created LAZILY (only when a method is actually invoked) so merely
+ * wiring `productionDeps()` at SW module load — which happens on import, even
+ * under tests that never sign in — does not touch `chrome` at construction time.
+ */
+function productionDeviceFlowDeps(): DeviceFlowDeps {
+  let cached: PatTokenProvider | undefined;
+  const provider = (): PatTokenProvider => (cached ??= new PatTokenProvider());
+  return {
+    resolveClientId: () =>
+      resolveClientId(
+        browser.storage.local as unknown as { get(k: string): Promise<Record<string, unknown>> },
+      ),
+    requestDeviceCode: (clientId) => requestDeviceCode(clientId),
+    pollForAccessToken: ({ clientId, deviceCode, interval, expiresIn, signal }) =>
+      pollForAccessToken(clientId, deviceCode, interval, expiresIn, provider(), { signal }),
+    // A thin PatTokenProvider facade whose getToken() defers construction too.
+    tokenProvider: {
+      getToken: () => provider().getToken(),
+      persist: (token: string) => provider().persist(token),
+      clear: () => provider().clear(),
+    } as PatTokenProvider,
+  };
+}
+
+/** Resolve the device-flow deps from `deps`, constructing production ones lazily. */
+function resolveDeviceFlowDeps(deps: SwDeps): DeviceFlowDeps {
+  return deps.deviceFlow ?? productionDeviceFlowDeps();
+}
+
 /** Production dependency wiring for the service-worker orchestration. */
 function productionDeps(): SwDeps {
   return {
     fetchRawPrData,
     analyze: (input) => analyzeInOffscreen(input),
+    // The reader's client reads the token via PatTokenProvider — the SAME store
+    // the device-flow poll persists into — so a device-flow sign-in makes the
+    // whole app work with no further wiring (KTD2: OAuth behind the token seam).
     createClient: () => new GithubClient(new PatTokenProvider()),
     submitReview: (client, params) => submitVerdictReview(client, params),
+    deviceFlow: productionDeviceFlowDeps(),
   };
+}
+
+/**
+ * In-flight Device Flow session state, held in SW memory. It is a best-effort
+ * progress cache for the options page's status polling — NOT the source of
+ * truth for "connected" (that is always "is a token stored", queried via
+ * {@link GetAuthStateRequest}), so an evicted-and-restarted SW that loses this
+ * state still reports the persisted token correctly. Only one flow runs at a
+ * time; starting a new one aborts the previous poll.
+ */
+interface DeviceFlowSession {
+  status: DeviceFlowStatus;
+  controller: AbortController;
+}
+
+let deviceFlowSession: DeviceFlowSession | undefined;
+
+/**
+ * Start a Device Flow: resolve the client id (an explicit `clientId` on the
+ * request overrides it), request a device code, and — on success — begin polling
+ * in the background (persisting the token on completion). Returns the user-facing
+ * code/URL for display. Any previous in-flight poll is aborted first so only one
+ * runs at a time. Exported for direct testing.
+ */
+export async function startDeviceFlow(
+  request: StartDeviceFlowRequest,
+  deps: SwDeps,
+): Promise<StartDeviceFlowResponse> {
+  const flow = resolveDeviceFlowDeps(deps);
+  // Abort any prior in-flight poll before starting a new flow.
+  deviceFlowSession?.controller.abort();
+
+  const clientId = request.clientId?.trim()
+    ? request.clientId.trim()
+    : await flow.resolveClientId();
+  if (!clientId) {
+    deviceFlowSession = undefined;
+    return {
+      ok: false,
+      reason: 'no_client_id',
+      error: 'No GitHub OAuth Client ID configured. Enter one below.',
+    };
+  }
+
+  const codeResult = await flow.requestDeviceCode(clientId);
+  if (!codeResult.ok) {
+    deviceFlowSession = undefined;
+    return { ok: false, reason: codeResult.reason, error: codeResult.message };
+  }
+
+  const { data } = codeResult;
+  const controller = new AbortController();
+  deviceFlowSession = { status: { state: 'pending' }, controller };
+
+  // Poll in the background; the options page reads progress via GET_DEVICE_FLOW_STATUS.
+  // `void` the promise deliberately: startDeviceFlow returns as soon as the code
+  // is displayable; the poll outcome lands in `deviceFlowSession.status`.
+  const session = deviceFlowSession;
+  void flow
+    .pollForAccessToken({
+      clientId,
+      deviceCode: data.deviceCode,
+      interval: data.interval,
+      expiresIn: data.expiresIn,
+      signal: controller.signal,
+    })
+    .then((result) => {
+      // Ignore if a newer flow superseded this one (its controller was aborted).
+      if (deviceFlowSession !== session) return;
+      deviceFlowSession.status = pollResultToStatus(result);
+    })
+    .catch((err: unknown) => {
+      if (deviceFlowSession !== session) return;
+      deviceFlowSession.status = {
+        state: 'error',
+        error: err instanceof Error ? err.message : String(err),
+      };
+    });
+
+  const response: StartDeviceFlowResponse = {
+    ok: true,
+    userCode: data.userCode,
+    verificationUri: data.verificationUri,
+    expiresIn: data.expiresIn,
+    interval: data.interval,
+  };
+  if (data.verificationUriComplete !== undefined) {
+    response.verificationUriComplete = data.verificationUriComplete;
+  }
+  return response;
+}
+
+/** Map a terminal/aborted poll result to the UI-facing status. */
+function pollResultToStatus(result: PollResult): DeviceFlowStatus {
+  switch (result.status) {
+    case 'connected':
+      return { state: 'connected' };
+    case 'denied':
+      return { state: 'denied' };
+    case 'expired':
+      return { state: 'expired' };
+    case 'aborted':
+      // A superseding flow aborted this one; treat as no-longer-pending.
+      return { state: 'idle' };
+    case 'error':
+      return { state: 'error', error: result.message };
+  }
+}
+
+/**
+ * Handle one options→SW request (Device Flow sign-in). Kept separate from the
+ * content→SW handler because the channels are distinct (`target: 'sw-options'`
+ * vs `'sw'`) and carry different message unions. Exported for round-trip tests.
+ */
+export async function handleOptionsRequest(
+  request: OptionsToSwRequest,
+  deps: SwDeps = productionDeps(),
+): Promise<StartDeviceFlowResponse | GetDeviceFlowStatusResponse | GetAuthStateResponse> {
+  switch (request.type) {
+    case 'pr-narrative-reader/start-device-flow':
+      return startDeviceFlow(request, deps);
+    case 'pr-narrative-reader/device-flow-status':
+      return { ok: true, status: deviceFlowSession?.status ?? { state: 'idle' } };
+    case 'pr-narrative-reader/get-auth-state': {
+      const token = await resolveDeviceFlowDeps(deps).tokenProvider.getToken();
+      return { ok: true, connected: token !== undefined };
+    }
+  }
 }
 
 /**
@@ -183,9 +389,11 @@ export function registerMessageListener(deps: SwDeps = productionDeps()): boolea
   if (!onMessage?.addListener) return false;
 
   onMessage.addListener((message: unknown): Promise<unknown> | undefined => {
-    if (!isContentToSwRequest(message)) return undefined; // not ours; let others handle
-    // Returning a Promise tells webextension-polyfill to reply asynchronously.
-    return handleRequest(message, deps);
+    // Returning a Promise tells webextension-polyfill to reply asynchronously;
+    // returning undefined lets other listeners handle a message that is not ours.
+    if (isContentToSwRequest(message)) return handleRequest(message, deps);
+    if (isOptionsToSwRequest(message)) return handleOptionsRequest(message, deps);
+    return undefined;
   });
   return true;
 }

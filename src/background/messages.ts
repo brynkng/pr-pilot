@@ -22,6 +22,16 @@ export const SAVE_REVIEW_STATE = 'pr-narrative-reader/save-review-state' as cons
 export const SUBMIT_REVIEW = 'pr-narrative-reader/submit-review' as const;
 
 /**
+ * Discriminators for the options→SW channel (GitHub Device Flow sign-in).
+ * These carry `target: 'sw-options'` (NOT `'sw'`) so they never collide with the
+ * content→SW traffic: the content script does device work through neither, and
+ * device flow must run in the SW (the only context that persists the token).
+ */
+export const START_DEVICE_FLOW = 'pr-narrative-reader/start-device-flow' as const;
+export const GET_DEVICE_FLOW_STATUS = 'pr-narrative-reader/device-flow-status' as const;
+export const GET_AUTH_STATE = 'pr-narrative-reader/get-auth-state' as const;
+
+/**
  * PR coordinates the content script derives from the page and sends to the SW.
  * `headSha` is optional: the content script supplies it when it can read it from
  * the DOM, but the SW re-derives the authoritative HEAD from the GitHub API
@@ -169,5 +179,97 @@ export function isSubmitReviewRequest(value: unknown): value is SubmitReviewRequ
     Array.isArray(v['verdicts']) &&
     typeof paths === 'object' &&
     paths !== null
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Options → SW channel: GitHub Device Flow sign-in.
+//
+// The options page cannot poll GitHub itself for the token (the token must be
+// persisted by the SW, the only reader), so it asks the SW to run the flow. The
+// SW starts polling in the background and reports progress via a status message
+// the options page polls (kept simple + robust to an evicted-and-woken SW: the
+// authoritative signal is always "is a token now present", not SW memory).
+// ---------------------------------------------------------------------------
+
+/**
+ * Options → SW: begin a Device Flow. The SW requests a device code, returns the
+ * `userCode`/`verificationUri` for display, and starts polling in the
+ * background. An optional `clientId` overrides the resolved one for this run
+ * (used when the baked-in constant is empty and the user typed an ID).
+ */
+export interface StartDeviceFlowRequest {
+  type: typeof START_DEVICE_FLOW;
+  target: 'sw-options';
+  /** Explicit client id for this run; when omitted the SW resolves one. */
+  clientId?: string;
+}
+
+/** Options → SW: ask for the current Device Flow poll status. */
+export interface GetDeviceFlowStatusRequest {
+  type: typeof GET_DEVICE_FLOW_STATUS;
+  target: 'sw-options';
+}
+
+/** Options → SW: ask whether a token is currently stored (connection state). */
+export interface GetAuthStateRequest {
+  type: typeof GET_AUTH_STATE;
+  target: 'sw-options';
+}
+
+/** The union of every options→SW request. */
+export type OptionsToSwRequest =
+  | StartDeviceFlowRequest
+  | GetDeviceFlowStatusRequest
+  | GetAuthStateRequest;
+
+/**
+ * The SW's response to {@link StartDeviceFlowRequest}. On `ok` it carries the
+ * user-facing code + verification URL to display and begins polling; the token
+ * itself never appears here. `no_client_id` is called out so the options page
+ * can steer the user to the Client ID field.
+ */
+export type StartDeviceFlowResponse =
+  | {
+      ok: true;
+      userCode: string;
+      verificationUri: string;
+      /** Prefilled verification URL, when GitHub provided one. */
+      verificationUriComplete?: string;
+      /** Seconds the code stays valid (for a UI countdown). */
+      expiresIn: number;
+      /** Poll interval in seconds. */
+      interval: number;
+    }
+  | { ok: false; reason: 'no_client_id' | 'network' | 'http'; error: string };
+
+/**
+ * Poll status the options page reads. Mirrors the device-flow poll states plus
+ * `idle` (no flow started). `connected` means the token is persisted and the
+ * reader will "just work". No token value is ever included.
+ */
+export type DeviceFlowStatus =
+  | { state: 'idle' }
+  | { state: 'pending' }
+  | { state: 'connected' }
+  | { state: 'denied' }
+  | { state: 'expired' }
+  | { state: 'error'; error: string };
+
+/** The SW's response to {@link GetDeviceFlowStatusRequest}. */
+export type GetDeviceFlowStatusResponse = { ok: true; status: DeviceFlowStatus };
+
+/** The SW's response to {@link GetAuthStateRequest}: is a token stored? */
+export type GetAuthStateResponse = { ok: true; connected: boolean };
+
+/** Type guard: a well-formed options→SW request of any kind. */
+export function isOptionsToSwRequest(value: unknown): value is OptionsToSwRequest {
+  if (typeof value !== 'object' || value === null) return false;
+  const v = value as Record<string, unknown>;
+  if (v['target'] !== 'sw-options') return false;
+  return (
+    v['type'] === START_DEVICE_FLOW ||
+    v['type'] === GET_DEVICE_FLOW_STATUS ||
+    v['type'] === GET_AUTH_STATE
   );
 }

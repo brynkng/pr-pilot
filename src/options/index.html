@@ -3,12 +3,15 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>PR Narrative Reader — Token</title>
+    <title>PR Narrative Reader — Sign in</title>
     <!--
-      Token-entry surface (KTD2). This page runs in the EXTENSION context (options
-      page / action popup), never in the content script, so the fine-grained PAT
-      the user pastes here never transits the github.com page world. The token is
-      written to chrome.storage.local at TRUSTED_CONTEXTS by index.ts.
+      Credential-entry surface (KTD2). This page runs in the EXTENSION context
+      (options page / action popup), never in the content script, so nothing here
+      transits the github.com page world. Two paths converge on ONE stored token
+      (chrome.storage.local @ TRUSTED_CONTEXTS), read only by the service worker:
+        1. Connect GitHub — GitHub Device Flow (secret-less, no backend). The SW
+           runs the flow and persists the resulting access token.
+        2. Paste a fine-grained PAT (fallback), persisted by index.ts.
 
       Content Security Policy is inherited from the manifest; all script is in the
       bundled index.js (no inline handlers) so it satisfies MV3's default CSP.
@@ -92,31 +95,116 @@
         font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
         font-size: 0.8rem;
       }
+      hr {
+        border: none;
+        border-top: 1px solid #8884;
+        margin: 1.75rem 0 1.25rem;
+      }
+      .connection {
+        font-size: 0.85rem;
+        font-weight: 600;
+        margin: 0.25rem 0 0.75rem;
+      }
+      .connection[data-connected='true'] {
+        color: #15803d;
+      }
+      .connection[data-connected='false'] {
+        color: inherit;
+        opacity: 0.75;
+        font-weight: 500;
+      }
+      .device-code {
+        margin: 0.85rem 0;
+        padding: 0.85rem 1rem;
+        border: 1px solid #8886;
+        border-radius: 8px;
+        background: #8881;
+      }
+      .device-code .code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 1.6rem;
+        font-weight: 700;
+        letter-spacing: 0.12em;
+        user-select: all;
+      }
+      .fallback-summary {
+        cursor: pointer;
+        font-weight: 600;
+        font-size: 0.9rem;
+        margin-top: 0.5rem;
+      }
     </style>
   </head>
   <body>
-    <h1>PR Narrative Reader — GitHub token</h1>
-    <p>
-      Paste a <strong>fine-grained personal access token</strong>. Scope it to the specific
-      repositories you review — not "all repositories" — with
-      <code>Pull requests: Read and write</code> and <code>Contents: Read</code>.
-    </p>
-    <p class="hint">
-      The token is stored in <code>chrome.storage.local</code> (trusted contexts only) and is read
-      only by the extension's service worker. It never leaves your browser and is never exposed to
-      the GitHub page.
+    <h1>PR Narrative Reader — connect GitHub</h1>
+
+    <p id="connection-state" class="connection" data-connected="false" role="status" aria-live="polite">
+      Not connected — sign in or paste a token below.
     </p>
 
-    <label for="token">Fine-grained PAT</label>
-    <input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="github_pat_…" />
+    <p>
+      Sign in with GitHub to read pull requests and submit reviews. This uses GitHub's
+      <strong>Device Flow</strong> — a browser authorize-page grant with no client secret and no
+      backend. The resulting token is stored in <code>chrome.storage.local</code> (trusted contexts
+      only) and read only by the extension's service worker.
+    </p>
 
     <div class="row">
-      <button id="save" type="button">Save token</button>
-      <button id="reveal" type="button" class="secondary">Show</button>
-      <button id="clear" type="button" class="secondary">Clear stored token</button>
+      <button id="connect" type="button">Connect GitHub</button>
     </div>
 
-    <div id="status" class="status" role="status" aria-live="polite"></div>
+    <label for="client-id">GitHub OAuth Client ID</label>
+    <input
+      id="client-id"
+      type="text"
+      autocomplete="off"
+      spellcheck="false"
+      placeholder="Iv1.… (only needed if not bundled in this build)"
+    />
+    <p class="hint">
+      Only required when this build ships without a baked-in Client ID. The Client ID is not a
+      secret. It is remembered for next time.
+    </p>
+
+    <section id="device-code-section" class="device-code" hidden aria-live="polite">
+      <p style="margin-top: 0">
+        Enter this code on GitHub, then approve access:
+      </p>
+      <div id="user-code" class="code"></div>
+      <p style="margin-bottom: 0">
+        Open <a id="verify-link" href="https://github.com/login/device" target="_blank" rel="noopener noreferrer"></a>
+        (opened automatically). Leave this page open until it says <strong>Connected</strong>.
+      </p>
+    </section>
+
+    <div id="df-status" class="status" role="status" aria-live="polite"></div>
+
+    <hr />
+
+    <details>
+      <summary class="fallback-summary">Or paste a token instead (fallback)</summary>
+      <p>
+        Paste a <strong>fine-grained personal access token</strong>. Scope it to the specific
+        repositories you review — not "all repositories" — with
+        <code>Pull requests: Read and write</code> and <code>Contents: Read</code>.
+      </p>
+      <p class="hint">
+        The token is stored in <code>chrome.storage.local</code> (trusted contexts only) and is read
+        only by the extension's service worker. It never leaves your browser and is never exposed to
+        the GitHub page.
+      </p>
+
+      <label for="token">Fine-grained PAT</label>
+      <input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="github_pat_…" />
+
+      <div class="row">
+        <button id="save" type="button">Save token</button>
+        <button id="reveal" type="button" class="secondary">Show</button>
+        <button id="clear" type="button" class="secondary">Clear stored token</button>
+      </div>
+
+      <div id="status" class="status" role="status" aria-live="polite"></div>
+    </details>
 
     <script type="module" src="./index.js"></script>
   </body>

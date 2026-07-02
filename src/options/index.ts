@@ -1,17 +1,34 @@
 /**
- * U2 — Options page controller (token-entry surface).
+ * U2 — Options page controller (token-entry surface) + Device Flow sign-in.
  *
- * This is the ONLY surface where the fine-grained PAT is entered (KTD2). It runs
- * in the extension context (options page / action popup), so the secret never
- * transits the content-script overlay. The token is written via U3's
- * {@link PatTokenProvider}, which persists it to `chrome.storage.local` pinned to
- * `TRUSTED_CONTEXTS` — inherently unreadable from the page/content-script world.
+ * This is the ONLY surface where GitHub credentials are established (KTD2). It
+ * runs in the extension context (options page / action popup), so nothing
+ * transits the content-script overlay. Two paths converge on ONE stored token
+ * that the reader's {@link PatTokenProvider} (and thus the whole app) reads:
+ *  1. **Connect GitHub (Device Flow)** — a secret-less, backend-less OAuth grant:
+ *     the SW hands back a `user_code` to type at github.com/login/device and
+ *     polls for the token in the background, persisting it on success.
+ *  2. **PAT paste** (fallback) — the user pastes a fine-grained token, persisted
+ *     via {@link PatTokenProvider.persist}.
  *
- * The DOM wiring is factored behind {@link bindOptionsPage} so the save/clear
- * behaviour is testable against a fake storage area without a real document.
+ * The DOM wiring is factored behind {@link bindOptionsPage} (PAT) and
+ * {@link bindDeviceFlow} (sign-in) so both are testable against fakes without a
+ * real document. All rendering uses `textContent` — never `innerHTML`.
  */
 
 import { PatTokenProvider } from '../background/github/auth.js';
+import { saveClientIdOverride, type ClientIdStorage } from '../config.js';
+import { DEVICE_VERIFICATION_URL } from '../background/github/device-flow.js';
+import {
+  GET_AUTH_STATE,
+  GET_DEVICE_FLOW_STATUS,
+  START_DEVICE_FLOW,
+  type DeviceFlowStatus,
+  type GetAuthStateResponse,
+  type GetDeviceFlowStatusResponse,
+  type OptionsToSwRequest,
+  type StartDeviceFlowResponse,
+} from '../background/messages.js';
 
 /** The subset of an `<input>`/`<button>` surface the controller drives. */
 export interface OptionsElements {
@@ -97,9 +114,213 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+// ---------------------------------------------------------------------------
+// Device Flow sign-in controller.
+// ---------------------------------------------------------------------------
+
+/** How often the options page polls the SW for device-flow status (ms). */
+const STATUS_POLL_INTERVAL_MS = 1500;
+
+/** The element surface the Device Flow controller drives (all via textContent). */
+export interface DeviceFlowElements {
+  /** "Connect GitHub" button; disabled while a flow is in progress. */
+  connectButton: Pick<HTMLButtonElement, 'disabled'> & {
+    addEventListener(type: 'click', handler: () => void): void;
+  };
+  /** Client ID field (used when the baked-in constant is empty). */
+  clientIdInput: Pick<HTMLInputElement, 'value'>;
+  /**
+   * Show/hide the code area and render its parts. `userCode` is displayed
+   * prominently; `verificationUri` is linked/opened. `visible:false` hides it.
+   */
+  showCode(info: {
+    visible: boolean;
+    userCode?: string;
+    verificationUri?: string;
+    verificationUriComplete?: string;
+  }): void;
+  /** Render the sign-in status line. `tone` styles success vs failure. */
+  setStatus(message: string, tone: 'ok' | 'error' | 'neutral'): void;
+  /** Render the persistent "connected / not connected" indicator. */
+  setConnection(connected: boolean): void;
+}
+
+/** Everything the Device Flow controller needs, injectable for tests. */
+export interface DeviceFlowDeps {
+  /** Send an options→SW message and await its typed response. */
+  sendMessage: (message: OptionsToSwRequest) => Promise<unknown>;
+  /** Persist (or clear) the Client ID override. Defaults to `chrome.storage.local`. */
+  saveClientId?: (clientId: string) => Promise<void>;
+  /** Open the verification URL (defaults to `window.open`). */
+  openUrl?: (url: string) => void;
+  /** Poll interval override (ms), for deterministic tests. */
+  pollIntervalMs?: number;
+  /** Injectable timers, for deterministic tests. */
+  setTimeoutImpl?: (handler: () => void, ms: number) => unknown;
+}
+
 /**
- * Bootstrap the real page: resolve the DOM elements and bind the controller.
- * Guarded so importing this module under Node (tests) does not touch `document`.
+ * Wire the Device Flow sign-in behaviour:
+ *  - Connect: persist any entered Client ID override, ask the SW to START the
+ *    flow, display the returned `user_code` + open the verification URL, then
+ *    poll the SW for status until it resolves (connected / denied / expired /
+ *    error), updating the status line and the connection indicator.
+ *  - {@link refreshConnection}: query the SW for whether a token is stored and
+ *    render the indicator (called on load).
+ *
+ * Returns the bound handlers so tests can invoke them directly.
+ */
+export function bindDeviceFlow(
+  elements: DeviceFlowElements,
+  deps: DeviceFlowDeps,
+): { connect: () => Promise<void>; refreshConnection: () => Promise<void> } {
+  const openUrl = deps.openUrl ?? ((url: string) => void globalThis.open?.(url, '_blank', 'noopener'));
+  const saveClientId =
+    deps.saveClientId ??
+    ((clientId: string) =>
+      saveClientIdOverride(
+        clientId,
+        chrome.storage.local as unknown as ClientIdStorage & {
+          set(items: Record<string, unknown>): Promise<void>;
+          remove(keys: string): Promise<void>;
+        },
+      ));
+  const scheduleTimeout =
+    deps.setTimeoutImpl ?? ((handler: () => void, ms: number) => setTimeout(handler, ms));
+  const pollMs = deps.pollIntervalMs ?? STATUS_POLL_INTERVAL_MS;
+
+  /** Poll the SW for status until a terminal state, then finalize the UI. */
+  const pollStatus = async (): Promise<void> => {
+    const response = (await deps.sendMessage({
+      type: GET_DEVICE_FLOW_STATUS,
+      target: 'sw-options',
+    })) as GetDeviceFlowStatusResponse | undefined;
+    const status: DeviceFlowStatus = response?.ok ? response.status : { state: 'idle' };
+
+    if (status.state === 'pending') {
+      // Still waiting on the user; schedule another poll.
+      scheduleTimeout(() => void pollStatus(), pollMs);
+      return;
+    }
+    // Terminal: finalize the UI and stop polling.
+    finalize(status);
+  };
+
+  /** Apply a terminal status to the UI (status line, code visibility, indicator). */
+  const finalize = (status: DeviceFlowStatus): void => {
+    elements.connectButton.disabled = false;
+    switch (status.state) {
+      case 'connected':
+        elements.showCode({ visible: false });
+        elements.setStatus('Connected ✓', 'ok');
+        elements.setConnection(true);
+        break;
+      case 'denied':
+        elements.showCode({ visible: false });
+        elements.setStatus('Authorization was declined on GitHub.', 'error');
+        break;
+      case 'expired':
+        elements.showCode({ visible: false });
+        elements.setStatus('The code expired. Click Connect GitHub to try again.', 'error');
+        break;
+      case 'error':
+        elements.showCode({ visible: false });
+        elements.setStatus(`Sign-in failed: ${status.error}`, 'error');
+        break;
+      case 'idle':
+        elements.showCode({ visible: false });
+        elements.setStatus('', 'neutral');
+        break;
+    }
+  };
+
+  const connect = async (): Promise<void> => {
+    elements.connectButton.disabled = true;
+    elements.setStatus('Requesting a device code from GitHub…', 'neutral');
+    elements.showCode({ visible: false });
+
+    // Persist any entered Client ID first so the SW can resolve it (and so it
+    // sticks for next time). Failure here is non-fatal — the SW may still have a
+    // baked-in id — so we surface it but continue.
+    const enteredClientId = elements.clientIdInput.value.trim();
+    if (enteredClientId.length > 0) {
+      try {
+        await saveClientId(enteredClientId);
+      } catch (err) {
+        elements.setStatus(`Could not save Client ID: ${errorMessage(err)}`, 'error');
+      }
+    }
+
+    let response: StartDeviceFlowResponse | undefined;
+    try {
+      const request: OptionsToSwRequest =
+        enteredClientId.length > 0
+          ? { type: START_DEVICE_FLOW, target: 'sw-options', clientId: enteredClientId }
+          : { type: START_DEVICE_FLOW, target: 'sw-options' };
+      response = (await deps.sendMessage(request)) as StartDeviceFlowResponse | undefined;
+    } catch (err) {
+      elements.connectButton.disabled = false;
+      elements.setStatus(`Could not start sign-in: ${errorMessage(err)}`, 'error');
+      return;
+    }
+
+    if (!response || !response.ok) {
+      elements.connectButton.disabled = false;
+      const message =
+        response?.ok === false
+          ? response.reason === 'no_client_id'
+            ? 'Enter a GitHub OAuth Client ID above, then click Connect GitHub.'
+            : `Could not start sign-in: ${response.error}`
+          : 'Could not start sign-in (no response from the extension).';
+      elements.setStatus(message, 'error');
+      return;
+    }
+
+    // Show the code prominently and open the verification page.
+    const codeInfo: {
+      visible: boolean;
+      userCode: string;
+      verificationUri: string;
+      verificationUriComplete?: string;
+    } = {
+      visible: true,
+      userCode: response.userCode,
+      verificationUri: response.verificationUri,
+    };
+    if (response.verificationUriComplete !== undefined) {
+      codeInfo.verificationUriComplete = response.verificationUriComplete;
+    }
+    elements.showCode(codeInfo);
+    elements.setStatus(
+      `Waiting for authorization… Enter code ${response.userCode} at ${response.verificationUri}`,
+      'neutral',
+    );
+    openUrl(response.verificationUriComplete ?? response.verificationUri);
+
+    // Begin polling the SW for the outcome.
+    scheduleTimeout(() => void pollStatus(), pollMs);
+  };
+
+  const refreshConnection = async (): Promise<void> => {
+    try {
+      const response = (await deps.sendMessage({ type: GET_AUTH_STATE, target: 'sw-options' })) as
+        | GetAuthStateResponse
+        | undefined;
+      elements.setConnection(response?.ok ? response.connected : false);
+    } catch {
+      elements.setConnection(false);
+    }
+  };
+
+  elements.connectButton.addEventListener('click', () => void connect());
+
+  return { connect, refreshConnection };
+}
+
+/**
+ * Bootstrap the real page: resolve the DOM elements and bind both controllers
+ * (PAT paste + Device Flow). Guarded so importing this module under Node (tests)
+ * does not touch `document`.
  */
 function bootstrap(): void {
   const doc = (globalThis as { document?: Document }).document;
@@ -133,6 +354,59 @@ function bootstrap(): void {
   }
 
   bindOptionsPage(elements);
+  void bootstrapDeviceFlow(doc);
+}
+
+/**
+ * Resolve the Device Flow DOM surface and bind its controller (best-effort).
+ * `webextension-polyfill` is imported DYNAMICALLY here (not at module top) so
+ * importing this module under Node — where the polyfill throws because there is
+ * no extension environment — never triggers it; this path only runs in a real
+ * browser (guarded by `document` in {@link bootstrap}).
+ */
+async function bootstrapDeviceFlow(doc: Document): Promise<void> {
+  const connectButton = doc.getElementById('connect');
+  const clientIdInput = doc.getElementById('client-id');
+  const codeSection = doc.getElementById('device-code-section');
+  const codeEl = doc.getElementById('user-code');
+  const verifyLink = doc.getElementById('verify-link');
+  const dfStatusEl = doc.getElementById('df-status');
+  const connectionEl = doc.getElementById('connection-state');
+  if (!(connectButton instanceof HTMLButtonElement) || !(clientIdInput instanceof HTMLInputElement)) {
+    return;
+  }
+
+  const elements: DeviceFlowElements = {
+    connectButton,
+    clientIdInput,
+    showCode({ visible, userCode, verificationUri, verificationUriComplete }) {
+      if (codeSection) codeSection.hidden = !visible;
+      if (codeEl) codeEl.textContent = visible && userCode ? userCode : '';
+      if (verifyLink instanceof HTMLAnchorElement) {
+        const href = verificationUriComplete ?? verificationUri ?? DEVICE_VERIFICATION_URL;
+        verifyLink.href = href;
+        verifyLink.textContent = visible ? (verificationUri ?? DEVICE_VERIFICATION_URL) : '';
+      }
+    },
+    setStatus(message, tone) {
+      if (!dfStatusEl) return;
+      dfStatusEl.textContent = message;
+      dfStatusEl.setAttribute('data-tone', tone);
+    },
+    setConnection(connected) {
+      if (!connectionEl) return;
+      connectionEl.textContent = connected
+        ? 'GitHub connected — a token is stored.'
+        : 'Not connected — sign in or paste a token below.';
+      connectionEl.setAttribute('data-connected', connected ? 'true' : 'false');
+    },
+  };
+
+  const { default: browser } = await import('webextension-polyfill');
+  const { refreshConnection } = bindDeviceFlow(elements, {
+    sendMessage: (message) => browser.runtime.sendMessage(message),
+  });
+  void refreshConnection();
 }
 
 bootstrap();
