@@ -306,22 +306,28 @@ export async function startDeviceFlow(
       // Ignore if a newer flow superseded this one (its controller was aborted).
       if (deviceFlowSession !== session) return;
       deviceFlowSession.status = pollResultToStatus(result);
+      // Clear the published user_code ONLY when it is genuinely spent/dead:
+      // connected (used), denied, or expired. Do NOT clear on a transient
+      // 'error' (network blip / 5xx) or 'aborted' (options page closed) — the
+      // device authorization may still be valid and the user could still be
+      // mid code-entry, so wiping it would needlessly break the autofill. A
+      // superseding flow clears+rewrites the code; the TTL retires any leftover.
+      if (
+        result.status === 'connected' ||
+        result.status === 'denied' ||
+        result.status === 'expired'
+      ) {
+        void clearPendingUserCode(flow.pendingCodeStorage).catch(() => {});
+      }
     })
     .catch((err: unknown) => {
+      // A thrown poll error is transient — record it, but KEEP the pending code
+      // so the autofill still works if the user is mid-flow on the device page.
       if (deviceFlowSession !== session) return;
       deviceFlowSession.status = {
         state: 'error',
         error: err instanceof Error ? err.message : String(err),
       };
-    })
-    // Every terminal poll outcome (connected / denied / expired / aborted /
-    // error) ends this flow — the pending user_code is now spent, so clear it so
-    // a later unrelated visit to the device page never auto-fills a dead code. A
-    // superseding flow already cleared+rewrote it; skip so we don't wipe the new
-    // one. Best-effort: a failed clear must not surface as an unhandled rejection.
-    .finally(() => {
-      if (deviceFlowSession !== session) return;
-      void clearPendingUserCode(flow.pendingCodeStorage).catch(() => {});
     });
 
   const response: StartDeviceFlowResponse = {
