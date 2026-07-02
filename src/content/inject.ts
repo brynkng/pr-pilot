@@ -171,6 +171,39 @@ export function renderStatus(container: ShadowRoot | HTMLElement, message: strin
   container.appendChild(p);
 }
 
+/**
+ * Render the install-gated state (U3.1): the GitHub App is not installed on this
+ * repo. Shows the actionable message and, when an install URL is provided, a
+ * SAFE anchor to it (href + textContent only — no innerHTML, matching view.ts).
+ * The `installUrl` originates from the SW's baked/overridden app slug, not from
+ * PR content, so it is not attacker-controlled; we still build the DOM safely.
+ */
+export function renderInstallGate(
+  container: ShadowRoot | HTMLElement,
+  message: string,
+  installUrl?: string,
+): void {
+  const doc = container.ownerDocument ?? document;
+  container.replaceChildren();
+
+  const p = doc.createElement('p');
+  p.setAttribute('part', 'status');
+  p.textContent = message; // textContent — safe
+  container.appendChild(p);
+
+  if (installUrl) {
+    const linkP = doc.createElement('p');
+    const anchor = doc.createElement('a');
+    anchor.setAttribute('href', installUrl); // setAttribute — not parsed as markup
+    anchor.setAttribute('target', '_blank');
+    anchor.setAttribute('rel', 'noopener noreferrer');
+    anchor.setAttribute('part', 'install-link');
+    anchor.textContent = 'Install the PR Narrative Reader GitHub App';
+    linkP.appendChild(anchor);
+    container.appendChild(linkP);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Overlay mount (shadow DOM) + de-dupe
 // ---------------------------------------------------------------------------
@@ -251,6 +284,9 @@ export async function mountOverlay(
     const response = await messenger.sendMessage(request);
     if (response.ok) {
       renderManifest(root, response.manifest, verdictMessenger);
+    } else if (response.appNotInstalled) {
+      // Install-gating (U3.1): show an actionable prompt (+ install link if any).
+      renderInstallGate(root, response.error, response.installUrl);
     } else {
       renderStatus(root, `PR Narrative Reader could not analyze this PR: ${response.error}`);
     }

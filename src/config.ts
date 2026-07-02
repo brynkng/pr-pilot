@@ -1,26 +1,48 @@
 /**
  * Static + user-overridable configuration.
  *
- * The GitHub **Device Flow** (secret-less, no backend) needs an OAuth App /
- * GitHub App *Client ID*. Unlike a client secret, the Client ID is not a
- * credential — it is safe to bake into the shipped extension. We therefore keep
- * it here as a constant, filled at release time, and additionally allow an
- * options-entered override (persisted in `chrome.storage.local`) so a build with
- * an empty constant is still usable for local testing before the real ID is
- * minted (KTD2: OAuth-via-no-backend slots behind the same token seam).
+ * The GitHub **Device Flow** (secret-less, no backend) needs a **GitHub App**
+ * *Client ID*. Unlike a client secret, the Client ID is not a credential — it is
+ * safe to bake into the shipped extension. We therefore keep it here as a
+ * constant, filled at release time, and additionally allow an options-entered
+ * override (persisted in `chrome.storage.local`) so a build with an empty
+ * constant is still usable for local testing before the real ID is minted
+ * (KTD2: OAuth-via-no-backend slots behind the same token seam).
+ *
+ * The App **slug** (its handle in the install URL, `github.com/apps/<slug>`) is
+ * likewise public and baked at release. It is only used to build the
+ * "install this app on the repo" link surfaced when a user-to-server token hits
+ * a repo the GitHub App is not installed on.
  *
  * The effective client id is: the options override if a non-blank one is set,
- * else {@link GITHUB_OAUTH_CLIENT_ID}. {@link resolveClientId} implements that.
+ * else {@link GITHUB_OAUTH_CLIENT_ID}. {@link resolveClientId} implements that;
+ * {@link resolveAppSlug} mirrors it for the slug.
  */
 
 /**
- * The baked-in GitHub OAuth App / GitHub App **Client ID** for Device Flow.
- * PLACEHOLDER — fill this with the real Client ID at release. It is NOT a
- * secret (Device Flow uses no client secret), so shipping it in the bundle is
- * expected and safe. When left empty, the options page's Client ID field is
- * used instead (see {@link resolveClientId}).
+ * The baked-in **GitHub App Client ID** for Device Flow. PLACEHOLDER — fill this
+ * with the real Client ID at release. It is NOT a secret (Device Flow uses no
+ * client secret), so shipping it in the bundle is expected and safe. When left
+ * empty, the options page's Client ID field is used instead (see
+ * {@link resolveClientId}).
  */
 export const GITHUB_OAUTH_CLIENT_ID = '' as const;
+
+/**
+ * The baked-in **GitHub App slug** — the app's handle in its install URL,
+ * `https://github.com/apps/<slug>/installations/new`. PLACEHOLDER — fill this
+ * with the real slug at release. Public (not a secret) and used only to build
+ * the install link shown when a repo lacks the app installation. When empty,
+ * the options page's App Slug field is used instead (see {@link resolveAppSlug}).
+ */
+export const GITHUB_APP_SLUG = '' as const;
+
+/**
+ * Storage key for an options-entered App Slug override. Kept alongside the
+ * Client ID key namespace. Exported so the options page and tests reference the
+ * same key.
+ */
+export const APP_SLUG_OVERRIDE_STORAGE_KEY = 'github.appSlug' as const;
 
 /**
  * Storage key for an options-entered Client ID override. Kept alongside the PAT
@@ -76,4 +98,51 @@ export async function saveClientIdOverride(
     return;
   }
   await storage.set({ [CLIENT_ID_OVERRIDE_STORAGE_KEY]: trimmed });
+}
+
+/**
+ * Resolve the effective GitHub App slug: the non-blank options override if
+ * present, else the baked-in {@link GITHUB_APP_SLUG}. Returns `undefined` when
+ * neither yields a non-empty value (the caller then omits the install link
+ * rather than linking to `github.com/apps//installations/new`). Mirrors
+ * {@link resolveClientId}.
+ *
+ * @param storage Storage area to read the override from. Injectable for tests.
+ */
+export async function resolveAppSlug(storage: ClientIdStorage): Promise<string | undefined> {
+  let override: string | undefined;
+  try {
+    const record = await storage.get(APP_SLUG_OVERRIDE_STORAGE_KEY);
+    const value = record[APP_SLUG_OVERRIDE_STORAGE_KEY];
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (trimmed.length > 0) override = trimmed;
+    }
+  } catch {
+    // Storage may be unavailable in some contexts; fall through to the constant.
+  }
+  if (override !== undefined) return override;
+  const baked = GITHUB_APP_SLUG.trim();
+  return baked.length > 0 ? baked : undefined;
+}
+
+/**
+ * Persist (or clear, when blank) the options-entered App Slug override. Mirrors
+ * {@link saveClientIdOverride}.
+ * @param slug The App slug to store; a blank value removes the override.
+ * @param storage Storage area to write to. Injectable for tests.
+ */
+export async function saveAppSlugOverride(
+  slug: string,
+  storage: ClientIdStorage & {
+    set(items: Record<string, unknown>): Promise<void>;
+    remove(keys: string): Promise<void>;
+  },
+): Promise<void> {
+  const trimmed = slug.trim();
+  if (trimmed.length === 0) {
+    await storage.remove(APP_SLUG_OVERRIDE_STORAGE_KEY);
+    return;
+  }
+  await storage.set({ [APP_SLUG_OVERRIDE_STORAGE_KEY]: trimmed });
 }

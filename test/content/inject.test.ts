@@ -231,6 +231,49 @@ describe('mountOverlay (content↔SW round-trip)', () => {
       'no token configured',
     );
   });
+
+  it('renders the install-gated state with a safe install link (U3.1)', async () => {
+    const doc = new FakeDocument();
+    const messenger: ContentMessenger = {
+      async sendMessage(): Promise<GetManifestResponse> {
+        return {
+          ok: false,
+          error: "The PR Narrative Reader GitHub App isn't installed on this repository. Ask an org admin to install it.",
+          appNotInstalled: true,
+          installUrl: 'https://github.com/apps/pr-narrative-reader/installations/new',
+        };
+      },
+    };
+    const mounted = await mountOverlay(
+      { location: { pathname: PR_PATH } as Location, document: doc as unknown as Document },
+      messenger,
+    );
+    expect(mounted).toBe(true);
+    const root = doc.getElementById(OVERLAY_HOST_ID)?.shadowRoot;
+    expect(root?.collectText()).toContain("isn't installed");
+    // A safe anchor (built via setAttribute, not innerHTML) points at the install URL.
+    const links = findByAttr(root as unknown as FakeElement, 'part', 'install-link');
+    expect(links.length).toBe(1);
+    expect(links[0]!.getAttribute('href')).toBe(
+      'https://github.com/apps/pr-narrative-reader/installations/new',
+    );
+  });
+
+  it('renders the install-gated state without a link when no install URL is provided', async () => {
+    const doc = new FakeDocument();
+    const messenger: ContentMessenger = {
+      async sendMessage(): Promise<GetManifestResponse> {
+        return { ok: false, error: "The app isn't installed on this repository.", appNotInstalled: true };
+      },
+    };
+    await mountOverlay(
+      { location: { pathname: PR_PATH } as Location, document: doc as unknown as Document },
+      messenger,
+    );
+    const root = doc.getElementById(OVERLAY_HOST_ID)?.shadowRoot;
+    expect(root?.collectText()).toContain("isn't installed");
+    expect(findByAttr(root as unknown as FakeElement, 'part', 'install-link').length).toBe(0);
+  });
 });
 
 describe('installMountLifecycle (Turbo/SPA re-mount, de-duped)', () => {

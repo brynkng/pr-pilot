@@ -1,13 +1,20 @@
 /**
- * GitHub **Device Flow** sign-in (service worker only).
+ * GitHub App **Device Flow** sign-in (service worker only).
  *
- * A secret-less, backend-less OAuth grant: the user is shown a short `user_code`
- * to type into `https://github.com/login/device`, and the extension polls for
- * the resulting access token. This complements — and converges with — the U3 PAT
- * paste: on success the access token is written through
- * {@link PatTokenProvider.persist}, the *same* store `TokenProvider.getToken`
- * reads, so the rest of the app (client, pulls, reviews) works unchanged (KTD2:
- * OAuth slots behind the token seam without touching the client/review logic).
+ * A secret-less, backend-less grant: the user is shown a short `user_code` to
+ * type into `https://github.com/login/device`, and the extension polls for the
+ * resulting **user-to-server** access token. On success the token bundle
+ * (access + refresh + expiries) is written through
+ * {@link GithubUserTokenProvider.persistTokenResponse}, the *same* store
+ * `TokenProvider.getToken` reads, so the rest of the app (client, pulls, reviews)
+ * works unchanged (KTD2: auth slots behind the token seam without touching the
+ * client/review logic).
+ *
+ * With the GitHub App's token-expiration ON, the token endpoint returns
+ * `expires_in` (8h) plus a single-use `refresh_token` (~6mo). Refresh is handled
+ * by {@link refreshUserToken} here and driven by the provider's silent-refresh
+ * path. GitHub Apps ignore the OAuth `scope` parameter — access is governed by
+ * the app's installation + permissions — so device-code requests send NO scope.
  *
  * Why NOT route through {@link GithubClient}: device flow hits
  * `github.com/login/*` (not `api.github.com`), needs no `Authorization` header,
@@ -16,13 +23,13 @@
  * a small dedicated `fetch` that still honors the MV3 service-worker 30s fetch
  * cap via an `AbortController` timeout (mirroring the client's pattern).
  *
- * SECURITY: the resulting `access_token` is never logged, never embedded in a
- * thrown error, and never returned to a non-service-worker caller — it only ever
- * flows into `PatTokenProvider.persist`. The `device_code` is likewise treated
- * as sensitive (it is a bearer of a pending grant) and is not surfaced to the UI.
+ * SECURITY: the resulting `access_token`/`refresh_token` are never logged, never
+ * embedded in a thrown error, and never returned to a non-service-worker caller —
+ * they only ever flow into the provider's persist. The `device_code` is likewise
+ * treated as sensitive (a bearer of a pending grant) and is not surfaced to the UI.
  */
 
-import type { PatTokenProvider } from './auth.js';
+import type { GithubUserTokenProvider } from './auth.js';
 
 /** Device-flow endpoints on `github.com` (NOT the `api.github.com` REST host). */
 export const DEVICE_CODE_URL = 'https://github.com/login/device/code';
@@ -30,13 +37,6 @@ export const ACCESS_TOKEN_URL = 'https://github.com/login/oauth/access_token';
 
 /** The user-facing verification page where the `user_code` is entered. */
 export const DEVICE_VERIFICATION_URL = 'https://github.com/login/device';
-
-/**
- * OAuth scope requested. `repo` is required to read private repos AND to submit
- * reviews (U7). This is a COARSE classic OAuth-App scope (full repo access); the
- * documented later upgrade is a GitHub App with fine-grained permissions.
- */
-export const DEVICE_FLOW_SCOPE = 'repo' as const;
 
 /**
  * Per-request timeout for a single device-flow HTTP call, under the MV3 service
@@ -93,14 +93,14 @@ export type RequestDeviceCodeResult =
 /**
  * Terminal + progress states of the access-token poll.
  *  - `connected`  — access token obtained and persisted (the token itself is
- *    intentionally NOT included in the result);
+ *    intentionally NOT included; `tokenType` is informational, e.g. `bearer`);
  *  - `denied`     — the user declined the grant (`access_denied`);
  *  - `expired`    — the `device_code` expired before authorization (restart);
  *  - `aborted`    — the caller's `AbortSignal` fired (e.g. options page left);
  *  - `error`      — an unexpected HTTP/network/parse failure (with a safe message).
  */
 export type PollResult =
-  | { status: 'connected'; scope: string; tokenType: string }
+  | { status: 'connected'; tokenType: string }
   | { status: 'denied' }
   | { status: 'expired' }
   | { status: 'aborted' }
@@ -121,11 +121,19 @@ export interface DeviceFlowFetch {
   fetchImpl?: typeof fetch;
 }
 
-/** Shape of the JSON body GitHub returns from the token endpoint. */
-interface TokenEndpointBody {
+/**
+ * Shape of the JSON body GitHub returns from the token endpoint (device-code
+ * exchange AND refresh). With the GitHub App's token-expiration ON, success
+ * carries `refresh_token` + both `*_expires_in` windows; GitHub Apps do not
+ * return a meaningful `scope`. Exported so the provider's persist path and tests
+ * share one shape.
+ */
+export interface TokenEndpointBody {
   access_token?: string;
   token_type?: string;
-  scope?: string;
+  refresh_token?: string;
+  expires_in?: number;
+  refresh_token_expires_in?: number;
   error?: string;
   error_description?: string;
 }
@@ -170,6 +178,9 @@ async function postJson(
  * Step 1 — request a device + user code (`POST /login/device/code`). On success
  * returns the codes/URIs and the recommended poll `interval`/`expires_in`. The
  * `clientId` must be non-empty (resolve it via `config.resolveClientId` first).
+ *
+ * No `scope` is sent: GitHub Apps ignore it (access is governed by the app's
+ * installation + fine-grained permissions, not OAuth scopes).
  */
 export async function requestDeviceCode(
   clientId: string,
@@ -180,18 +191,13 @@ export async function requestDeviceCode(
     return {
       ok: false,
       reason: 'no_client_id',
-      message: 'No GitHub OAuth Client ID configured.',
+      message: 'No GitHub App Client ID configured.',
     };
   }
   const fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
   let payload: unknown;
   try {
-    payload = await postJson(
-      DEVICE_CODE_URL,
-      { client_id: trimmedId, scope: DEVICE_FLOW_SCOPE },
-      fetchImpl,
-      undefined,
-    );
+    payload = await postJson(DEVICE_CODE_URL, { client_id: trimmedId }, fetchImpl, undefined);
   } catch (err) {
     return { ok: false, reason: 'network', message: errorMessage(err) };
   }
@@ -237,19 +243,20 @@ export async function requestDeviceCode(
  *  - `slow_down` → increase the interval by {@link SLOW_DOWN_INCREMENT_S}s and keep polling;
  *  - `expired_token` → resolve `expired` (the caller restarts);
  *  - `access_denied` → resolve `denied`;
- *  - success (`access_token`) → persist via {@link PatTokenProvider.persist},
- *    then resolve `connected`.
+ *  - success (`access_token`) → persist the full bundle via
+ *    {@link GithubUserTokenProvider.persistTokenResponse} (using the injected
+ *    `now` as the expiry base), then resolve `connected`.
  *
  * Bounded by `expiresInS` (stops with `expired` once the window elapses) and by
  * `signal` (resolves `aborted` if the caller cancels — e.g. options page unloads
- * or the user starts a new flow). The access token is persisted but never
- * returned.
+ * or the user starts a new flow). The access/refresh tokens are persisted but
+ * never returned.
  *
- * @param clientId       Effective OAuth client id (resolved by the caller).
+ * @param clientId       Effective GitHub App client id (resolved by the caller).
  * @param deviceCode     The `device_code` from {@link requestDeviceCode}.
  * @param intervalS      Initial poll interval in seconds.
  * @param expiresInS     Seconds the device code stays valid.
- * @param provider       Where the access token is persisted (the token seam).
+ * @param provider       Where the token bundle is persisted (the token seam).
  * @param handlers       Optional progress callbacks + abort signal.
  * @param deps           Injectable fetch/clock for tests.
  */
@@ -258,7 +265,7 @@ export async function pollForAccessToken(
   deviceCode: string,
   intervalS: number,
   expiresInS: number,
-  provider: Pick<PatTokenProvider, 'persist'>,
+  provider: Pick<GithubUserTokenProvider, 'persistTokenResponse'>,
   handlers: PollHandlers & { signal?: AbortSignal } = {},
   deps: DeviceFlowFetch & DeviceFlowClock = {},
 ): Promise<PollResult> {
@@ -292,12 +299,13 @@ export async function pollForAccessToken(
       return { status: 'error', message: errorMessage(err) };
     }
 
-    // Success: persist the token via the SAME seam getToken() reads, then done.
+    // Success: persist the full bundle via the SAME seam getToken() reads, then
+    // done. The injected `now` is the expiry base so the stored expiries line up
+    // with the clock the provider later reads.
     if (typeof body.access_token === 'string' && body.access_token.length > 0) {
-      await provider.persist(body.access_token);
+      await provider.persistTokenResponse(body, now());
       return {
         status: 'connected',
-        scope: typeof body.scope === 'string' ? body.scope : DEVICE_FLOW_SCOPE,
         tokenType: typeof body.token_type === 'string' ? body.token_type : 'bearer',
       };
     }
@@ -326,6 +334,84 @@ export async function pollForAccessToken(
     if (remaining <= 0) return { status: 'expired' };
     await sleep(Math.min(intervalMs, remaining));
   }
+}
+
+/**
+ * Outcome of a refresh-token exchange. `ok` carries the new bundle (a fresh
+ * access token AND a fresh single-use refresh token — GitHub rotates it and
+ * invalidates the old one). `invalid_grant` means the refresh token is dead
+ * (expired / already used / revoked) → the caller must force a reconnect;
+ * `network`/`http` are transient → the caller keeps the credential. Mirrors
+ * {@link RefreshOutcome} in `auth.ts` (declared there to avoid an import cycle).
+ */
+export type RefreshResult =
+  | { ok: true; body: TokenEndpointBody }
+  | { ok: false; kind: 'invalid_grant' | 'network' | 'http'; message: string };
+
+/**
+ * GitHub `error` codes that mean the refresh token can never succeed again, so
+ * the only recovery is a fresh device-flow sign-in. `bad_refresh_token` is
+ * GitHub's documented code; `invalid_grant` is the generic OAuth equivalent;
+ * `unauthorized`/`incorrect_client_credentials` here (on a refresh with no
+ * secret) likewise cannot be retried into success.
+ */
+const DEAD_REFRESH_ERRORS = new Set([
+  'bad_refresh_token',
+  'invalid_grant',
+  'unauthorized',
+  'incorrect_client_credentials',
+]);
+
+/**
+ * Refresh a user-to-server token: `POST /login/oauth/access_token` with
+ * `{ client_id, grant_type: 'refresh_token', refresh_token }`. NO client secret
+ * (the token came from device flow). Returns the new bundle on success, or a
+ * typed failure the provider maps to reconnect-vs-retry.
+ *
+ * SECURITY: the refresh token is sent only in the request body; neither it nor
+ * the returned tokens are logged, thrown, or returned outside the {@link RefreshResult}.
+ *
+ * @param clientId     Effective GitHub App client id.
+ * @param refreshToken The stored single-use refresh token (`ghr_…`).
+ * @param deps         Injectable `fetch` for tests.
+ */
+export async function refreshUserToken(
+  clientId: string,
+  refreshToken: string,
+  deps: DeviceFlowFetch = {},
+): Promise<RefreshResult> {
+  const fetchImpl = deps.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  let payload: unknown;
+  try {
+    payload = await postJson(
+      ACCESS_TOKEN_URL,
+      {
+        client_id: clientId,
+        grant_type: 'refresh_token',
+        refresh_token: refreshToken,
+      },
+      fetchImpl,
+      undefined,
+    );
+  } catch (err) {
+    return { ok: false, kind: 'network', message: errorMessage(err) };
+  }
+
+  if (typeof payload !== 'object' || payload === null) {
+    return { ok: false, kind: 'http', message: 'Malformed refresh response.' };
+  }
+  const body = payload as TokenEndpointBody;
+
+  if (typeof body.access_token === 'string' && body.access_token.length > 0) {
+    return { ok: true, body };
+  }
+
+  const error = typeof body.error === 'string' ? body.error : 'unknown_error';
+  const message = describeError(body.error, body.error_description);
+  // A dead refresh token forces reconnect; anything else is treated as a
+  // (retryable) http error so we don't discard a still-valid credential.
+  const kind = DEAD_REFRESH_ERRORS.has(error) ? 'invalid_grant' : 'http';
+  return { ok: false, kind, message };
 }
 
 /** Coerce an unknown to a finite number, else a fallback. */

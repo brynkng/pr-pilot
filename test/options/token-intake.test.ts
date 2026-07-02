@@ -1,16 +1,20 @@
 /**
- * U2 options-page (token-intake) tests (plan §U2):
- *  - the options page writes the token via PatTokenProvider.persist to
- *    chrome.storage.local pinned at TRUSTED_CONTEXTS;
+ * U2/U3.1 options-page (token-intake) tests:
+ *  - the options page writes the pasted token via GithubUserTokenProvider.persistPat
+ *    to chrome.storage.local pinned at TRUSTED_CONTEXTS (as the structured credential);
  *  - after save, the token is cleared from the input (never lingers in the DOM);
  *  - the SAME storage is unreadable from a simulated content-script (untrusted)
  *    context — the token never reaches the page world (KTD2);
- *  - empty input is rejected; clear() removes the stored token;
+ *  - empty input is rejected; clear() removes the stored credential;
  *  - a storage failure surfaces to the status line without echoing the token.
  */
 import { afterEach, describe, expect, it } from 'vitest';
 import { bindOptionsPage, type OptionsElements } from '../../src/options/index.js';
-import { PatTokenProvider, PAT_STORAGE_KEY, TOKEN_ACCESS_LEVEL } from '../../src/background/github/auth.js';
+import {
+  GithubUserTokenProvider,
+  USER_TOKEN_STORAGE_KEY,
+  TOKEN_ACCESS_LEVEL,
+} from '../../src/background/github/auth.js';
 import { FakeStorageArea, installChromeStorage, uninstallChrome } from '../background/github/helpers.js';
 
 afterEach(() => uninstallChrome());
@@ -61,18 +65,26 @@ function fakeElements(): OptionsElements & {
 }
 
 describe('options page token intake', () => {
-  it('persists the pasted token at TRUSTED_CONTEXTS and clears the field', async () => {
+  it('persists the pasted token at TRUSTED_CONTEXTS (structured credential) and clears the field', async () => {
     const area = new FakeStorageArea();
     installChromeStorage(area);
     const els = fakeElements();
-    const provider = new PatTokenProvider(area as unknown as chrome.storage.StorageArea);
+    const provider = new GithubUserTokenProvider({
+      storage: area as unknown as chrome.storage.StorageArea,
+    });
     const { save } = bindOptionsPage(els, { provider });
 
     els.input.value = '  github_pat_secret123  ';
     await save();
 
-    // Stored under the documented key, pinned trusted-only.
-    expect((await area.get(PAT_STORAGE_KEY))[PAT_STORAGE_KEY]).toBe('github_pat_secret123');
+    // Stored (trimmed) as the structured credential under the new key, pinned
+    // trusted-only, and readable back through the provider.
+    const stored = JSON.parse(String((await area.get(USER_TOKEN_STORAGE_KEY))[USER_TOKEN_STORAGE_KEY])) as {
+      source: string;
+      accessToken: string;
+    };
+    expect(stored).toEqual({ source: 'pat', accessToken: 'github_pat_secret123' });
+    expect(await provider.getToken()).toBe('github_pat_secret123');
     expect(area.accessLevel).toBe(TOKEN_ACCESS_LEVEL);
     expect(area.setAccessLevelCalls).toBeGreaterThan(0);
     // The secret does not linger in the input after a successful save.
@@ -84,7 +96,9 @@ describe('options page token intake', () => {
     const area = new FakeStorageArea();
     installChromeStorage(area);
     const els = fakeElements();
-    const provider = new PatTokenProvider(area as unknown as chrome.storage.StorageArea);
+    const provider = new GithubUserTokenProvider({
+      storage: area as unknown as chrome.storage.StorageArea,
+    });
     const { save } = bindOptionsPage(els, { provider });
 
     els.input.value = 'github_pat_secret123';
@@ -92,7 +106,9 @@ describe('options page token intake', () => {
 
     // The content-script world tries to read storage.local.
     area.callerContext = 'untrusted';
-    const contentScriptProvider = new PatTokenProvider(area as unknown as chrome.storage.StorageArea);
+    const contentScriptProvider = new GithubUserTokenProvider({
+      storage: area as unknown as chrome.storage.StorageArea,
+    });
     await expect(contentScriptProvider.getToken()).rejects.toThrow(/not allowed from this context/i);
   });
 
@@ -100,35 +116,40 @@ describe('options page token intake', () => {
     const area = new FakeStorageArea();
     installChromeStorage(area);
     const els = fakeElements();
-    const provider = new PatTokenProvider(area as unknown as chrome.storage.StorageArea);
+    const provider = new GithubUserTokenProvider({
+      storage: area as unknown as chrome.storage.StorageArea,
+    });
     const { save } = bindOptionsPage(els, { provider });
 
     els.input.value = '   ';
     await save();
 
     expect(els.lastStatus.tone).toBe('error');
-    expect((await area.get(PAT_STORAGE_KEY))[PAT_STORAGE_KEY]).toBeUndefined();
+    expect((await area.get(USER_TOKEN_STORAGE_KEY))[USER_TOKEN_STORAGE_KEY]).toBeUndefined();
   });
 
-  it('clear() removes the stored token', async () => {
+  it('clear() removes the stored credential', async () => {
     const area = new FakeStorageArea();
     installChromeStorage(area);
     const els = fakeElements();
-    const provider = new PatTokenProvider(area as unknown as chrome.storage.StorageArea);
+    const provider = new GithubUserTokenProvider({
+      storage: area as unknown as chrome.storage.StorageArea,
+    });
     const { save, clear } = bindOptionsPage(els, { provider });
 
     els.input.value = 'github_pat_secret123';
     await save();
-    expect((await area.get(PAT_STORAGE_KEY))[PAT_STORAGE_KEY]).toBe('github_pat_secret123');
+    expect(await provider.getToken()).toBe('github_pat_secret123');
 
     await clear();
-    expect((await area.get(PAT_STORAGE_KEY))[PAT_STORAGE_KEY]).toBeUndefined();
+    expect((await area.get(USER_TOKEN_STORAGE_KEY))[USER_TOKEN_STORAGE_KEY]).toBeUndefined();
+    expect(await provider.getToken()).toBeUndefined();
     expect(els.lastStatus.tone).toBe('ok');
   });
 
   it('surfaces a storage failure without echoing the token', async () => {
     const failing = {
-      async persist(_token: string): Promise<void> {
+      async persistPat(_token: string): Promise<void> {
         throw new Error('quota exceeded');
       },
       async clear(): Promise<void> {},

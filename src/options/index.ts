@@ -1,23 +1,25 @@
 /**
- * U2 — Options page controller (token-entry surface) + Device Flow sign-in.
+ * U2/U3.1 — Options page controller (token-entry surface) + Device Flow sign-in.
  *
  * This is the ONLY surface where GitHub credentials are established (KTD2). It
  * runs in the extension context (options page / action popup), so nothing
- * transits the content-script overlay. Two paths converge on ONE stored token
- * that the reader's {@link PatTokenProvider} (and thus the whole app) reads:
- *  1. **Connect GitHub (Device Flow)** — a secret-less, backend-less OAuth grant:
- *     the SW hands back a `user_code` to type at github.com/login/device and
- *     polls for the token in the background, persisting it on success.
+ * transits the content-script overlay. Two paths converge on ONE stored
+ * credential that the reader's {@link GithubUserTokenProvider} (and thus the
+ * whole app) reads:
+ *  1. **Connect GitHub (Device Flow)** — a secret-less, backend-less GitHub App
+ *     grant: the SW hands back a `user_code` to type at github.com/login/device
+ *     and polls for the user-to-server token in the background, persisting the
+ *     bundle (access + refresh + expiries) on success.
  *  2. **PAT paste** (fallback) — the user pastes a fine-grained token, persisted
- *     via {@link PatTokenProvider.persist}.
+ *     via {@link GithubUserTokenProvider.persistPat}.
  *
  * The DOM wiring is factored behind {@link bindOptionsPage} (PAT) and
  * {@link bindDeviceFlow} (sign-in) so both are testable against fakes without a
  * real document. All rendering uses `textContent` — never `innerHTML`.
  */
 
-import { PatTokenProvider } from '../background/github/auth.js';
-import { saveClientIdOverride, type ClientIdStorage } from '../config.js';
+import { GithubUserTokenProvider } from '../background/github/auth.js';
+import { saveAppSlugOverride, saveClientIdOverride, type ClientIdStorage } from '../config.js';
 import { DEVICE_VERIFICATION_URL } from '../background/github/device-flow.js';
 import {
   GET_AUTH_STATE,
@@ -48,15 +50,19 @@ export interface OptionsElements {
 
 /** Everything the controller needs, injectable for tests. */
 export interface OptionsDeps {
-  /** Persists / clears the PAT. Defaults to a `PatTokenProvider` over `storage.local`. */
-  provider?: Pick<PatTokenProvider, 'persist' | 'clear'>;
+  /**
+   * Persists / clears the credential. Defaults to a {@link GithubUserTokenProvider}
+   * over `storage.local`; the pasted PAT is stored via `persistPat` as the
+   * structured credential the reader reads.
+   */
+  provider?: Pick<GithubUserTokenProvider, 'persistPat' | 'clear'>;
 }
 
 /**
  * Wire the options-page behaviour onto the given elements:
  *  - Save: trim the pasted token; reject empty input; otherwise persist via the
  *    provider (→ `chrome.storage.local` @ TRUSTED_CONTEXTS) and clear the field.
- *  - Clear: remove the stored token.
+ *  - Clear: remove the stored credential.
  *  - Reveal (optional): toggle the input between password/text.
  *
  * All storage errors are surfaced to the status line WITHOUT echoing the token.
@@ -66,7 +72,7 @@ export function bindOptionsPage(
   elements: OptionsElements,
   deps: OptionsDeps = {},
 ): { save: () => Promise<void>; clear: () => Promise<void> } {
-  const provider = deps.provider ?? new PatTokenProvider();
+  const provider = deps.provider ?? new GithubUserTokenProvider();
 
   const save = async (): Promise<void> => {
     const token = elements.tokenInput.value.trim();
@@ -76,7 +82,7 @@ export function bindOptionsPage(
     }
     elements.saveButton.disabled = true;
     try {
-      await provider.persist(token);
+      await provider.persistPat(token);
       // Never keep the secret in the DOM after a successful save.
       elements.tokenInput.value = '';
       elements.setStatus('Token saved. It is stored for the service worker only.', 'ok');
@@ -130,6 +136,12 @@ export interface DeviceFlowElements {
   /** Client ID field (used when the baked-in constant is empty). */
   clientIdInput: Pick<HTMLInputElement, 'value'>;
   /**
+   * App Slug field (used when the baked-in constant is empty), so a tester can
+   * set the GitHub App's install-URL handle without a rebuild. Optional — when
+   * absent, the slug is simply not overridden.
+   */
+  appSlugInput?: Pick<HTMLInputElement, 'value'>;
+  /**
    * Show/hide the code area and render its parts. `userCode` is displayed
    * prominently; `verificationUri` is linked/opened. `visible:false` hides it.
    */
@@ -151,6 +163,8 @@ export interface DeviceFlowDeps {
   sendMessage: (message: OptionsToSwRequest) => Promise<unknown>;
   /** Persist (or clear) the Client ID override. Defaults to `chrome.storage.local`. */
   saveClientId?: (clientId: string) => Promise<void>;
+  /** Persist (or clear) the App Slug override. Defaults to `chrome.storage.local`. */
+  saveAppSlug?: (slug: string) => Promise<void>;
   /** Open the verification URL (defaults to `window.open`). */
   openUrl?: (url: string) => void;
   /** Poll interval override (ms), for deterministic tests. */
@@ -175,16 +189,18 @@ export function bindDeviceFlow(
   deps: DeviceFlowDeps,
 ): { connect: () => Promise<void>; refreshConnection: () => Promise<void> } {
   const openUrl = deps.openUrl ?? ((url: string) => void globalThis.open?.(url, '_blank', 'noopener'));
+  const storageForConfig = (): ClientIdStorage & {
+    set(items: Record<string, unknown>): Promise<void>;
+    remove(keys: string): Promise<void>;
+  } =>
+    chrome.storage.local as unknown as ClientIdStorage & {
+      set(items: Record<string, unknown>): Promise<void>;
+      remove(keys: string): Promise<void>;
+    };
   const saveClientId =
-    deps.saveClientId ??
-    ((clientId: string) =>
-      saveClientIdOverride(
-        clientId,
-        chrome.storage.local as unknown as ClientIdStorage & {
-          set(items: Record<string, unknown>): Promise<void>;
-          remove(keys: string): Promise<void>;
-        },
-      ));
+    deps.saveClientId ?? ((clientId: string) => saveClientIdOverride(clientId, storageForConfig()));
+  const saveAppSlug =
+    deps.saveAppSlug ?? ((slug: string) => saveAppSlugOverride(slug, storageForConfig()));
   const scheduleTimeout =
     deps.setTimeoutImpl ?? ((handler: () => void, ms: number) => setTimeout(handler, ms));
   const pollMs = deps.pollIntervalMs ?? STATUS_POLL_INTERVAL_MS;
@@ -248,6 +264,17 @@ export function bindDeviceFlow(
         await saveClientId(enteredClientId);
       } catch (err) {
         elements.setStatus(`Could not save Client ID: ${errorMessage(err)}`, 'error');
+      }
+    }
+
+    // Persist any entered App Slug too (used only for the install link surfaced
+    // when a repo lacks the app). Non-fatal — sign-in works without it.
+    const enteredAppSlug = elements.appSlugInput?.value.trim() ?? '';
+    if (enteredAppSlug.length > 0) {
+      try {
+        await saveAppSlug(enteredAppSlug);
+      } catch (err) {
+        elements.setStatus(`Could not save App Slug: ${errorMessage(err)}`, 'error');
       }
     }
 
@@ -367,6 +394,7 @@ function bootstrap(): void {
 async function bootstrapDeviceFlow(doc: Document): Promise<void> {
   const connectButton = doc.getElementById('connect');
   const clientIdInput = doc.getElementById('client-id');
+  const appSlugInput = doc.getElementById('app-slug');
   const codeSection = doc.getElementById('device-code-section');
   const codeEl = doc.getElementById('user-code');
   const verifyLink = doc.getElementById('verify-link');
@@ -401,6 +429,9 @@ async function bootstrapDeviceFlow(doc: Document): Promise<void> {
       connectionEl.setAttribute('data-connected', connected ? 'true' : 'false');
     },
   };
+  if (appSlugInput instanceof HTMLInputElement) {
+    elements.appSlugInput = appSlugInput;
+  }
 
   const { default: browser } = await import('webextension-polyfill');
   const { refreshConnection } = bindDeviceFlow(elements, {

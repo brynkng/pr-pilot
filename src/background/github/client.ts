@@ -82,6 +82,23 @@ export class GithubApiError extends Error {
   }
 }
 
+/**
+ * True when `err` is a GitHub "the app isn't installed on this repo" failure
+ * (U3.1 install-gating). A user-to-server token can only reach repos where the
+ * GitHub App is installed AND the user has access; a missing installation
+ * surfaces as **403 with body message "Resource not accessible by integration"**.
+ * Pure + exported so the SW and content overlay can render an actionable
+ * "install the app" state instead of a generic error. The body snippet is
+ * already scrubbed, so matching it leaks nothing.
+ */
+export function isAppNotInstalledError(err: unknown): boolean {
+  return (
+    err instanceof GithubApiError &&
+    err.status === 403 &&
+    /not accessible by integration/i.test(err.bodySnippet)
+  );
+}
+
 const DEFAULTS = {
   maxConcurrency: 6,
   timeoutMs: 25_000,
@@ -107,7 +124,13 @@ export function makeScrubber(token: string | undefined): (text: string) => strin
     // Redact `Authorization: Bearer <anything>` / `token <anything>` renderings,
     // regardless of the concrete secret, so even an unexpected header shape is caught.
     out = out.replace(/(authorization"?\s*[:=]\s*"?)(bearer|token)\s+[^\s"'\\]+/gi, `$1$2 ${REDACTED}`);
-    out = out.replace(/\b(bearer|token)\s+gh[po]_[A-Za-z0-9_]+/gi, `$1 ${REDACTED}`);
+    // Redact a `Bearer`/`token` prefix followed by ANY GitHub token rendering:
+    // classic/user/refresh/server/app tokens (`gh?_…`) and fine-grained PATs
+    // (`github_pat_…`). Covers ghp_/gho_/ghu_/ghr_/ghs_/gha_ in one pattern.
+    out = out.replace(
+      /\b(bearer|token)\s+(gh[a-z]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)/gi,
+      `$1 ${REDACTED}`,
+    );
     // Redact the exact token value wherever it appears verbatim.
     if (escaped) out = out.replace(new RegExp(escaped, 'g'), REDACTED);
     return out;
@@ -216,25 +239,51 @@ export class GithubClient {
    * (the caller decodes JSON or text). Retries rate-limited responses, aborts
    * on timeout and retries, and throws a scrubbed {@link GithubApiError} on a
    * non-retryable/retries-exhausted non-OK response.
+   *
+   * ONE-SHOT 401 refresh-retry (U3.1): a user-to-server token can be invalidated
+   * server-side before its recorded expiry (early invalidation / clock skew). If
+   * a request that CARRIED a token comes back 401, we ask the token provider for a
+   * forced refresh and — if that yields a *different* token — rebuild the
+   * `Authorization` header and retry the request exactly once. This is distinct
+   * from (and wraps) the rate-limit retry loop, and cannot loop more than once.
    */
   async request(path: string, options: RequestOptions = {}): Promise<Response> {
-    const token = await this.#tokens.getToken();
-    const scrub = makeScrubber(token);
     const url = path.startsWith('http') ? path : `${GITHUB_API_BASE}${path}`;
+    await this.#semaphore.acquire();
+    try {
+      const token = await this.#tokens.getToken();
+      let scrub = makeScrubber(token);
+      const headers = this.#buildHeaders(options, token);
 
+      try {
+        return await this.#requestWithRetries(url, headers, options, scrub);
+      } catch (err) {
+        // Only a 401 on a request that HAD a token is eligible for a refresh-retry.
+        if (!(err instanceof GithubApiError) || err.status !== 401 || token === undefined) {
+          throw err;
+        }
+        const refreshed = await this.#tokens.getToken({ forceRefresh: true });
+        // No new token, or the same token came back → nothing more to try.
+        if (refreshed === undefined || refreshed === token) throw err;
+
+        scrub = makeScrubber(refreshed);
+        const retryHeaders = this.#buildHeaders(options, refreshed);
+        return await this.#requestWithRetries(url, retryHeaders, options, scrub);
+      }
+    } finally {
+      this.#semaphore.release();
+    }
+  }
+
+  /** Build the request headers, setting `Authorization` only when a token exists. */
+  #buildHeaders(options: RequestOptions, token: string | undefined): Record<string, string> {
     const headers: Record<string, string> = {
       Accept: options.accept ?? 'application/vnd.github+json',
       'X-GitHub-Api-Version': GITHUB_API_VERSION,
       ...options.headers,
     };
     if (token) headers['Authorization'] = `Bearer ${token}`;
-
-    await this.#semaphore.acquire();
-    try {
-      return await this.#requestWithRetries(url, headers, options, scrub);
-    } finally {
-      this.#semaphore.release();
-    }
+    return headers;
   }
 
   /** Convenience: request a path and decode a JSON body of type `T`. */

@@ -35,6 +35,19 @@ describe('makeScrubber', () => {
     const scrub = makeScrubber(undefined);
     expect(scrub('Authorization: token ghp_abcDEF123')).toContain(REDACTED);
   });
+
+  it('redacts ALL GitHub token renderings: ghu_, ghr_, and github_pat_', () => {
+    const scrub = makeScrubber(undefined);
+    // user-to-server access token
+    expect(scrub('Authorization: Bearer ghu_userToServer123')).not.toContain('ghu_userToServer123');
+    expect(scrub('Authorization: Bearer ghu_userToServer123')).toContain(REDACTED);
+    // refresh token (must never leak in a log/error either)
+    expect(scrub('sent token ghr_refreshTokenABC')).toContain(REDACTED);
+    expect(scrub('sent token ghr_refreshTokenABC')).not.toContain('ghr_refreshTokenABC');
+    // fine-grained PAT
+    expect(scrub('bearer github_pat_11ABCDEfghijkl')).toContain(REDACTED);
+    expect(scrub('bearer github_pat_11ABCDEfghijkl')).not.toContain('github_pat_11ABCDEfghijkl');
+  });
 });
 
 describe('computeRateLimitBackoffMs', () => {
@@ -229,5 +242,98 @@ describe('GithubClient auth header', () => {
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(textResponse('diff --git a b'));
     const client = new GithubClient(staticTokens(TOKEN), { fetchImpl });
     expect(await client.requestText('/d')).toBe('diff --git a b');
+  });
+});
+
+describe('GithubClient one-shot 401 refresh-retry', () => {
+  /** A provider whose forced refresh yields a different token exactly once. */
+  function refreshingTokens(initial: string, refreshed: string): TokenProvider & { calls: boolean[] } {
+    const calls: boolean[] = [];
+    return {
+      calls,
+      getToken: async (opts) => {
+        calls.push(opts?.forceRefresh === true);
+        return opts?.forceRefresh ? refreshed : initial;
+      },
+    };
+  }
+
+  it('refreshes once on 401 and retries with the new token, returning 200', async () => {
+    const tokens = refreshingTokens('ghu_stale', 'ghu_fresh');
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      // First attempt (stale token) → 401.
+      .mockResolvedValueOnce(new Response('{"message":"Bad credentials"}', { status: 401 }))
+      // Retry (fresh token) → 200.
+      .mockResolvedValueOnce(jsonResponse({ ok: true }));
+
+    const client = new GithubClient(tokens, { fetchImpl, maxRetries: 0 });
+    const result = await client.requestJson<{ ok: boolean }>('/repos/o/r/pulls/1');
+
+    expect(result).toEqual({ ok: true });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    // Exactly one forced refresh (the second getToken call).
+    expect(tokens.calls).toEqual([false, true]);
+    // The retry carried the refreshed bearer token.
+    const retryHeaders = (fetchImpl.mock.calls[1]![1] as RequestInit).headers as Record<string, string>;
+    expect(retryHeaders['Authorization']).toBe('Bearer ghu_fresh');
+  });
+
+  it('throws GithubApiError when the request stays 401 after the single refresh-retry', async () => {
+    const tokens = refreshingTokens('ghu_stale', 'ghu_fresh');
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(new Response('{"message":"Bad credentials"}', { status: 401, statusText: 'Unauthorized' }));
+
+    const client = new GithubClient(tokens, { fetchImpl, maxRetries: 0 });
+    let thrown: unknown;
+    try {
+      await client.request('/x');
+    } catch (err) {
+      thrown = err;
+    }
+    expect(thrown).toBeInstanceOf(GithubApiError);
+    expect((thrown as GithubApiError).status).toBe(401);
+    // Initial attempt + one retry only — the retry does NOT loop again.
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(tokens.calls).toEqual([false, true]);
+  });
+
+  it('does NOT attempt a refresh-retry when no token was present', async () => {
+    let forcedRefreshes = 0;
+    const tokens: TokenProvider = {
+      getToken: async (opts) => {
+        if (opts?.forceRefresh) forcedRefreshes += 1;
+        return undefined; // never authenticated
+      },
+    };
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(new Response('{"message":"Requires authentication"}', { status: 401 }));
+
+    const client = new GithubClient(tokens, { fetchImpl, maxRetries: 0 });
+    await expect(client.request('/x')).rejects.toBeInstanceOf(GithubApiError);
+    // No token → nothing to refresh; only the single initial attempt.
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(forcedRefreshes).toBe(0);
+  });
+
+  it('does NOT retry when the forced refresh returns the same token', async () => {
+    let calls = 0;
+    const tokens: TokenProvider = {
+      getToken: async () => {
+        calls += 1;
+        return 'ghu_same'; // refresh yields no new token
+      },
+    };
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(new Response('{"message":"Bad credentials"}', { status: 401 }));
+
+    const client = new GithubClient(tokens, { fetchImpl, maxRetries: 0 });
+    await expect(client.request('/x')).rejects.toBeInstanceOf(GithubApiError);
+    // Same token back → no point retrying: one attempt only.
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(calls).toBe(2); // initial getToken + one forced getToken
   });
 });

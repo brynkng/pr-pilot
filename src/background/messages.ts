@@ -103,10 +103,17 @@ export interface ReviewState {
   verdicts: ReviewVerdict[];
 }
 
-/** The SW's response to {@link GetManifestRequest}. */
+/**
+ * The SW's response to {@link GetManifestRequest}. On failure `error` is a
+ * scrubbed, human-readable message. When the failure is specifically "the GitHub
+ * App is not installed on this repo" (U3.1 install-gating), `appNotInstalled` is
+ * set so the overlay renders an actionable install prompt; `installUrl` is the
+ * `github.com/apps/<slug>/installations/new` link when a slug is configured
+ * (omitted otherwise). Neither carries any token/secret.
+ */
 export type GetManifestResponse =
   | { ok: true; manifest: NarrativeManifest }
-  | { ok: false; error: string };
+  | { ok: false; error: string; appNotInstalled?: boolean; installUrl?: string };
 
 /** The SW's response to {@link GetReviewStateRequest}. */
 export type GetReviewStateResponse =

@@ -82,7 +82,7 @@ function deviceFlowDeps(options: {
       },
     pollForAccessToken: async ({ signal }) => {
       sawSignal.current = signal;
-      return options.poll ? options.poll(signal) : { status: 'connected', scope: 'repo', tokenType: 'bearer' };
+      return options.poll ? options.poll(signal) : { status: 'connected', tokenType: 'bearer' };
     },
     tokenProvider: provider,
     pendingCodeStorage,
@@ -112,7 +112,7 @@ describe('handleOptionsRequest — START_DEVICE_FLOW', () => {
       provider,
       poll: async () => {
         await provider.persist('gho_fromDeviceFlow');
-        return { status: 'connected', scope: 'repo', tokenType: 'bearer' };
+        return { status: 'connected', tokenType: 'bearer' };
       },
     });
 

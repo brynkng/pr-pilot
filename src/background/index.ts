@@ -9,7 +9,7 @@
  *    GitHub, and `chrome.storage.local`.
  *
  * Orchestration on a `get-manifest` request from the content script:
- *   parse PR coordinates → new GithubClient(new PatTokenProvider())
+ *   parse PR coordinates → new GithubClient(new GithubUserTokenProvider(...))
  *   → fetchRawPrData(...) → ensure offscreen doc → send AnalyzePrRequest
  *   (input = RawPrData, which satisfies AnalysisInput) → receive NarrativeManifest
  *   → return it to the content script.
@@ -22,8 +22,8 @@
  */
 
 import browser from 'webextension-polyfill';
-import { PatTokenProvider } from './github/auth.js';
-import { GithubClient } from './github/client.js';
+import { GithubUserTokenProvider } from './github/auth.js';
+import { GithubClient, isAppNotInstalledError } from './github/client.js';
 import { fetchRawPrData, type RawPrData } from './github/pulls.js';
 import {
   submitVerdictReview,
@@ -32,6 +32,7 @@ import {
 } from './github/reviews.js';
 import {
   pollForAccessToken,
+  refreshUserToken,
   requestDeviceCode,
   type PollResult,
   type RequestDeviceCodeResult,
@@ -59,7 +60,7 @@ import {
   type SubmitReviewRequest,
   type SubmitReviewResponse,
 } from './messages.js';
-import { resolveClientId } from '../config.js';
+import { resolveAppSlug, resolveClientId } from '../config.js';
 import { loadReviewState, saveReviewState } from '../storage/state.js';
 import type { NarrativeManifest, ReviewVerdict } from '../manifest-model/schema.js';
 import type { AnalysisInput } from '../analysis/types.js';
@@ -110,7 +111,7 @@ export interface DeviceFlowDeps {
   resolveClientId: () => Promise<string | undefined>;
   /** Request a device + user code from GitHub. */
   requestDeviceCode: (clientId: string) => Promise<RequestDeviceCodeResult>;
-  /** Poll GitHub for the access token; persists it on success. */
+  /** Poll GitHub for the access token; persists the bundle on success. */
   pollForAccessToken: (args: {
     clientId: string;
     deviceCode: string;
@@ -118,8 +119,12 @@ export interface DeviceFlowDeps {
     expiresIn: number;
     signal: AbortSignal;
   }) => Promise<PollResult>;
-  /** Provider used to report connection state (a token is stored). */
-  tokenProvider: PatTokenProvider;
+  /**
+   * Provider used to report connection state (a token is stored). Only
+   * {@link GithubUserTokenProvider.getToken} is exercised by the router; the
+   * poll persists through the same provider via {@link pollForAccessToken}.
+   */
+  tokenProvider: Pick<GithubUserTokenProvider, 'getToken'>;
   /**
    * Where the pending display `user_code` is written for the `device-autofill`
    * content script (zero-typing connect). Shared `chrome.storage.local` surface;
@@ -143,6 +148,41 @@ export async function buildManifest(
   return deps.analyze(input);
 }
 
+/** Resolve the effective GitHub App client id from the real storage area. */
+function resolveClientIdFromStorage(): Promise<string | undefined> {
+  return resolveClientId(
+    browser.storage.local as unknown as { get(k: string): Promise<Record<string, unknown>> },
+  );
+}
+
+/**
+ * Build the GitHub App install URL (`github.com/apps/<slug>/installations/new`)
+ * from the resolved app slug, or `undefined` when no slug is configured (the
+ * overlay then shows the friendly text without a link). The slug is public.
+ */
+async function buildInstallUrl(): Promise<string | undefined> {
+  const slug = await resolveAppSlug(
+    browser.storage.local as unknown as { get(k: string): Promise<Record<string, unknown>> },
+  );
+  if (slug === undefined) return undefined;
+  return `https://github.com/apps/${encodeURIComponent(slug)}/installations/new`;
+}
+
+/**
+ * Build the production {@link GithubUserTokenProvider}: it reads/writes the
+ * structured credential in `chrome.storage.local` (trusted-only) and refreshes an
+ * about-to-expire user token via {@link refreshUserToken}, resolving the app's
+ * client id from storage. `refreshUserToken` is INJECTED (not imported by
+ * `auth.ts`) to avoid a device-flow ↔ auth import cycle.
+ */
+function makeUserTokenProvider(): GithubUserTokenProvider {
+  return new GithubUserTokenProvider({
+    storage: browser.storage.local as unknown as chrome.storage.StorageArea,
+    resolveClientId: resolveClientIdFromStorage,
+    refresh: (clientId, refreshToken) => refreshUserToken(clientId, refreshToken),
+  });
+}
+
 /**
  * Production Device Flow collaborators (real GitHub HTTP + storage). The token
  * provider is created LAZILY (only when a method is actually invoked) so merely
@@ -150,25 +190,20 @@ export async function buildManifest(
  * under tests that never sign in — does not touch `chrome` at construction time.
  */
 function productionDeviceFlowDeps(): DeviceFlowDeps {
-  let cached: PatTokenProvider | undefined;
-  const provider = (): PatTokenProvider => (cached ??= new PatTokenProvider());
+  let cached: GithubUserTokenProvider | undefined;
+  const provider = (): GithubUserTokenProvider => (cached ??= makeUserTokenProvider());
   return {
-    resolveClientId: () =>
-      resolveClientId(
-        browser.storage.local as unknown as { get(k: string): Promise<Record<string, unknown>> },
-      ),
+    resolveClientId: resolveClientIdFromStorage,
     requestDeviceCode: (clientId) => requestDeviceCode(clientId),
     pollForAccessToken: ({ clientId, deviceCode, interval, expiresIn, signal }) =>
       pollForAccessToken(clientId, deviceCode, interval, expiresIn, provider(), { signal }),
-    // A thin PatTokenProvider facade whose getToken() defers construction too.
+    // A thin facade whose getToken() defers construction too.
     tokenProvider: {
-      getToken: () => provider().getToken(),
-      persist: (token: string) => provider().persist(token),
-      clear: () => provider().clear(),
-    } as PatTokenProvider,
+      getToken: (opts) => provider().getToken(opts),
+    },
     // The non-secret display user_code is shared with the content script via the
     // default `chrome.storage.local` area (readable from the page world), NOT the
-    // trusted-only PAT store — see pending-code.ts.
+    // trusted-only token store — see pending-code.ts.
     pendingCodeStorage: browser.storage.local as unknown as PendingCodeStorage,
   };
 }
@@ -183,10 +218,11 @@ function productionDeps(): SwDeps {
   return {
     fetchRawPrData,
     analyze: (input) => analyzeInOffscreen(input),
-    // The reader's client reads the token via PatTokenProvider — the SAME store
-    // the device-flow poll persists into — so a device-flow sign-in makes the
-    // whole app work with no further wiring (KTD2: OAuth behind the token seam).
-    createClient: () => new GithubClient(new PatTokenProvider()),
+    // The reader's client reads through GithubUserTokenProvider — the SAME store
+    // the device-flow poll persists into, with silent refresh — so a device-flow
+    // sign-in makes the whole app work with no further wiring (KTD2: auth behind
+    // the token seam).
+    createClient: () => new GithubClient(makeUserTokenProvider()),
     submitReview: (client, params) => submitVerdictReview(client, params),
     deviceFlow: productionDeviceFlowDeps(),
   };
@@ -387,8 +423,28 @@ export async function handleRequest(
   try {
     switch (request.type) {
       case 'pr-narrative-reader/get-manifest': {
-        const manifest = await buildManifest(request.coordinates, deps);
-        return { ok: true, manifest };
+        try {
+          const manifest = await buildManifest(request.coordinates, deps);
+          return { ok: true, manifest };
+        } catch (err) {
+          // Install-gating (U3.1): a user-to-server token that reaches a repo the
+          // GitHub App is not installed on gets a 403 "not accessible by
+          // integration". Surface an actionable state (+ install link when a slug
+          // is configured) instead of a generic error. The scrubbed message and
+          // the install URL carry no secret.
+          if (isAppNotInstalledError(err)) {
+            const response: GetManifestResponse = {
+              ok: false,
+              error:
+                "The PR Narrative Reader GitHub App isn't installed on this repository. Ask an org admin to install it.",
+              appNotInstalled: true,
+            };
+            const installUrl = await buildInstallUrl();
+            if (installUrl !== undefined) response.installUrl = installUrl;
+            return response;
+          }
+          throw err;
+        }
       }
       case 'pr-narrative-reader/get-review-state': {
         const state = (await loadReviewState(request.pr)) ?? { verdicts: [] };

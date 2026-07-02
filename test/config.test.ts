@@ -1,15 +1,21 @@
 /**
- * Config / client-id resolution tests:
- *  - resolveClientId returns the options override when a non-blank one is stored;
- *  - falls back to the baked-in constant otherwise (empty in this build → undefined);
+ * Config / client-id + app-slug resolution tests:
+ *  - resolveClientId / resolveAppSlug return the options override when a non-blank
+ *    one is stored;
+ *  - fall back to the baked-in constant otherwise (empty in this build → undefined);
  *  - a blank override is ignored;
- *  - saveClientIdOverride writes a trimmed value and clears on blank input.
+ *  - saveClientIdOverride / saveAppSlugOverride write a trimmed value and clear on
+ *    blank input.
  */
 import { describe, expect, it } from 'vitest';
 import {
+  APP_SLUG_OVERRIDE_STORAGE_KEY,
   CLIENT_ID_OVERRIDE_STORAGE_KEY,
+  GITHUB_APP_SLUG,
   GITHUB_OAUTH_CLIENT_ID,
+  resolveAppSlug,
   resolveClientId,
+  saveAppSlugOverride,
   saveClientIdOverride,
 } from '../src/config.js';
 
@@ -63,6 +69,45 @@ describe('saveClientIdOverride', () => {
     await saveClientIdOverride('   ', storage);
     expect(
       (await storage.get(CLIENT_ID_OVERRIDE_STORAGE_KEY))[CLIENT_ID_OVERRIDE_STORAGE_KEY],
+    ).toBeUndefined();
+  });
+});
+
+describe('resolveAppSlug', () => {
+  it('prefers a non-blank stored override', async () => {
+    const storage = new MemStorage();
+    await storage.set({ [APP_SLUG_OVERRIDE_STORAGE_KEY]: '  my-app  ' });
+    expect(await resolveAppSlug(storage)).toBe('my-app');
+  });
+
+  it('falls back to the baked-in constant when no override is set', async () => {
+    const storage = new MemStorage();
+    // The shipped constant is an empty placeholder → undefined here.
+    expect(await resolveAppSlug(storage)).toBe(GITHUB_APP_SLUG.trim() || undefined);
+  });
+
+  it('ignores a blank override', async () => {
+    const storage = new MemStorage();
+    await storage.set({ [APP_SLUG_OVERRIDE_STORAGE_KEY]: '   ' });
+    expect(await resolveAppSlug(storage)).toBe(GITHUB_APP_SLUG.trim() || undefined);
+  });
+});
+
+describe('saveAppSlugOverride', () => {
+  it('stores a trimmed slug', async () => {
+    const storage = new MemStorage();
+    await saveAppSlugOverride('  pr-narrative-reader  ', storage);
+    expect((await storage.get(APP_SLUG_OVERRIDE_STORAGE_KEY))[APP_SLUG_OVERRIDE_STORAGE_KEY]).toBe(
+      'pr-narrative-reader',
+    );
+  });
+
+  it('clears the override when given a blank value', async () => {
+    const storage = new MemStorage();
+    await saveAppSlugOverride('my-app', storage);
+    await saveAppSlugOverride('   ', storage);
+    expect(
+      (await storage.get(APP_SLUG_OVERRIDE_STORAGE_KEY))[APP_SLUG_OVERRIDE_STORAGE_KEY],
     ).toBeUndefined();
   });
 });
