@@ -1,0 +1,310 @@
+/**
+ * U6 — Reader view (safe DOM construction + rendering).
+ *
+ * This module owns ALL DOM creation for the Reader. Its single hard rule
+ * (plan §U6, KTD): every PR-derived string — chunk paths, titles, summaries,
+ * ranking-signal reasons, noise reasons, decision fields — is written with
+ * `textContent` or via attribute setters that the browser does not parse as
+ * markup. It NEVER assigns `innerHTML`/`outerHTML`/`insertAdjacentHTML` with PR
+ * content. PR content is attacker-controlled and this code runs in the
+ * content-script context, so an injection here would be an XSS in the host page.
+ *
+ * The functions here are deliberately data-in / element-out and side-effect-free
+ * apart from constructing nodes, so `reader.ts` can compose them and the tests
+ * can assert on the produced text. They are written against a minimal DOM
+ * surface (createElement / setAttribute / textContent / appendChild) and
+ * FEATURE-DETECT anything richer (classList, addEventListener, focus, dataset),
+ * so the same code runs under the browser and under the dependency-free DOM stub
+ * the content tests use.
+ */
+
+import type {
+  Chunk,
+  Provenance,
+} from '../../manifest-model/schema.js';
+import type { OrderMode, WhyModel } from './model.js';
+import { provenanceLabel } from './model.js';
+
+/** Stable data attribute marking a per-chunk container (U7 verdict hook). */
+export const CHUNK_ID_ATTR = 'data-prnr-chunk-id';
+/** Data attribute marking the element as the currently-active chunk (U7 hook). */
+export const CURRENT_CHUNK_ATTR = 'data-prnr-current';
+/** `part` name the host page can target; also a stable test/query handle. */
+export const READER_PART = 'reader';
+
+/** The minimal element surface this module relies on (browser + stub share it). */
+interface MinimalElement {
+  setAttribute(name: string, value: string): void;
+  appendChild(child: this): this;
+  textContent: string;
+  ownerDocument: MinimalDocument | null;
+}
+/** The minimal document surface: an element factory. */
+interface MinimalDocument {
+  createElement(tag: string): MinimalElement;
+}
+
+/** A DOM node as this module treats it (structurally minimal, browser-compatible). */
+export type El = HTMLElement;
+
+/** Resolve the owning document of a container (falling back to the global). */
+export function ownerDocumentOf(container: { ownerDocument: Document | null } | ShadowRoot): Document {
+  const owner = (container as { ownerDocument: Document | null }).ownerDocument;
+  return owner ?? (globalThis as unknown as { document: Document }).document;
+}
+
+/**
+ * Create an element and set its textContent + attributes SAFELY. `text` is
+ * assigned via `textContent` (never parsed as HTML). Attribute values are set
+ * via `setAttribute`, which likewise does not parse markup.
+ */
+export function makeEl(
+  doc: MinimalDocument,
+  tag: string,
+  options: { text?: string; attrs?: Record<string, string>; className?: string } = {},
+): El {
+  const el = doc.createElement(tag) as unknown as El & MinimalElement;
+  if (options.className !== undefined) {
+    // Set via setAttribute('class', …): an inert attribute assignment that the
+    // browser does not parse as markup, and which the DOM test stub records too
+    // (it has no `className` property).
+    el.setAttribute('class', options.className);
+  }
+  if (options.attrs) {
+    for (const [k, v] of Object.entries(options.attrs)) el.setAttribute(k, v);
+  }
+  if (options.text !== undefined) {
+    // textContent — the browser does NOT parse this as HTML, so attacker markup
+    // in PR strings renders as inert text (the U6 escaping guarantee).
+    el.textContent = options.text;
+  }
+  return el as El;
+}
+
+/** Append `children` to `parent` and return `parent` (fluent helper). */
+export function append(parent: El, ...children: El[]): El {
+  const p = parent as unknown as MinimalElement;
+  for (const c of children) p.appendChild(c as unknown as MinimalElement);
+  return parent;
+}
+
+/**
+ * A provenance badge (R3). Renders the human label via textContent and stamps a
+ * `data-provenance` attribute so styling can distinguish rungs (Authored /
+ * Inferred / Structural) WITHOUT hardcoding structural-only. Attacker content
+ * never reaches here — the label comes from a fixed enum map.
+ */
+export function provenanceBadge(doc: MinimalDocument, provenance: Provenance): El {
+  return makeEl(doc, 'span', {
+    text: provenanceLabel(provenance),
+    className: 'prnr-badge',
+    attrs: { 'data-provenance': provenance, part: 'provenance-badge' },
+  });
+}
+
+/** A precise/heuristic label chip for a why-row (KTD3 — never mislabels). */
+export function signalKindChip(doc: MinimalDocument, kind: 'precise' | 'heuristic'): El {
+  return makeEl(doc, 'span', {
+    text: kind === 'precise' ? 'Precise' : 'Heuristic',
+    className: `prnr-kind prnr-kind-${kind}`,
+    attrs: { 'data-signal-kind': kind, part: 'signal-kind' },
+  });
+}
+
+/**
+ * Render the why-panel for a chunk (R11): its place in the sequence ("chunk N of
+ * M"), aggregate score, provenance, and one row per ranking signal — each row
+ * carrying the signal's precise/heuristic chip and its plain-text reason via
+ * textContent (KTD3). When `why.structuralOnly` the heading frames the "why" as
+ * structural, honestly (v1), without hardcoding it for the enriched case.
+ */
+export function renderWhyPanel(doc: MinimalDocument, why: WhyModel): El {
+  const panel = makeEl(doc, 'section', {
+    className: 'prnr-why',
+    attrs: { part: 'why-panel' },
+  });
+
+  const heading = makeEl(doc, 'h3', {
+    text: why.structuralOnly ? 'Why this ranks here (structural)' : 'Why this ranks here',
+    className: 'prnr-why-heading',
+  });
+  append(panel, heading);
+
+  // Place-in-sequence line: "Chunk N of M" (+ score when the ranker set one).
+  const place =
+    why.score !== undefined
+      ? `Chunk ${why.position} of ${why.total} · score ${why.score}`
+      : `Chunk ${why.position} of ${why.total}`;
+  append(
+    panel,
+    append(
+      makeEl(doc, 'p', { className: 'prnr-why-place' }),
+      makeEl(doc, 'span', { text: place, className: 'prnr-why-place-text' }),
+      provenanceBadge(doc, why.provenance),
+    ),
+  );
+
+  if (why.reasons.length === 0) {
+    append(
+      panel,
+      makeEl(doc, 'p', {
+        text: 'No ranking signals were recorded for this chunk.',
+        className: 'prnr-why-empty',
+      }),
+    );
+    return panel;
+  }
+
+  const list = makeEl(doc, 'ul', { className: 'prnr-why-list', attrs: { part: 'why-list' } });
+  for (const r of why.reasons) {
+    const item = makeEl(doc, 'li', {
+      className: 'prnr-why-item',
+      attrs: { 'data-signal-id': r.id },
+    });
+    append(item, signalKindChip(doc, r.kind), provenanceBadge(doc, r.provenance));
+    // Reason text via textContent — attacker-safe.
+    append(item, makeEl(doc, 'span', { text: r.reason, className: 'prnr-why-reason' }));
+    append(list, item);
+  }
+  append(panel, list);
+  return panel;
+}
+
+/**
+ * Render a single main-flow chunk card (R10, R11). The card is the STABLE hook
+ * U7 attaches verdict controls to: it carries {@link CHUNK_ID_ATTR} and, when
+ * active, {@link CURRENT_CHUNK_ATTR}. All PR-derived text (title, path,
+ * previousPath, summary) is set via textContent.
+ *
+ * The card is focusable (tabindex) so keyboard users land on it and U7 can wire
+ * verdict shortcuts to the focused chunk without restructuring.
+ */
+export function renderChunkCard(
+  doc: MinimalDocument,
+  chunk: Chunk,
+  opts: { position: number; total: number; isCurrent: boolean; why: WhyModel },
+): El {
+  const card = makeEl(doc, 'article', {
+    className: opts.isCurrent ? 'prnr-chunk prnr-chunk-current' : 'prnr-chunk',
+    attrs: {
+      [CHUNK_ID_ATTR]: chunk.id,
+      part: 'chunk',
+      tabindex: opts.isCurrent ? '0' : '-1',
+      role: 'group',
+      'aria-current': opts.isCurrent ? 'true' : 'false',
+    },
+  });
+  if (opts.isCurrent) card.setAttribute(CURRENT_CHUNK_ATTR, 'true');
+
+  // Header: title + provenance badge.
+  const header = makeEl(doc, 'header', { className: 'prnr-chunk-header' });
+  append(
+    header,
+    makeEl(doc, 'h2', { text: chunk.title, className: 'prnr-chunk-title' }),
+    provenanceBadge(doc, chunk.provenance),
+  );
+  append(card, header);
+
+  // Path line (+ rename arrow when previousPath present). Both via textContent.
+  const pathLine = makeEl(doc, 'p', { className: 'prnr-chunk-path', attrs: { part: 'chunk-path' } });
+  if (chunk.previousPath !== undefined) {
+    append(
+      pathLine,
+      makeEl(doc, 'span', { text: chunk.previousPath, className: 'prnr-path-prev' }),
+      makeEl(doc, 'span', { text: ' → ', className: 'prnr-path-arrow' }),
+      makeEl(doc, 'span', { text: chunk.path, className: 'prnr-path-cur' }),
+    );
+  } else {
+    append(pathLine, makeEl(doc, 'span', { text: chunk.path, className: 'prnr-path-cur' }));
+  }
+  append(card, pathLine);
+
+  // Optional summary.
+  if (chunk.summary !== undefined && chunk.summary.length > 0) {
+    append(card, makeEl(doc, 'p', { text: chunk.summary, className: 'prnr-chunk-summary' }));
+  }
+
+  // Why-panel (R11).
+  append(card, renderWhyPanel(doc, opts.why));
+
+  return card;
+}
+
+/**
+ * Render one collapsed noise node (R9): a disclosure whose summary names the
+ * file and whose body shows the demotion reason via textContent. Uses a native
+ * `<details>` so expansion works without JS in the browser; the controller also
+ * tracks expansion state so the stub (no `<details>` behavior) stays correct.
+ */
+export function renderNoiseNode(
+  doc: MinimalDocument,
+  chunk: Chunk,
+  opts: { expanded: boolean },
+): El {
+  const details = makeEl(doc, 'details', {
+    className: 'prnr-noise',
+    attrs: { [CHUNK_ID_ATTR]: chunk.id, part: 'noise-node' },
+  });
+  if (opts.expanded) details.setAttribute('open', '');
+
+  const summary = makeEl(doc, 'summary', { className: 'prnr-noise-summary' });
+  append(
+    summary,
+    makeEl(doc, 'span', { text: chunk.title, className: 'prnr-noise-title' }),
+    makeEl(doc, 'span', { text: chunk.path, className: 'prnr-noise-path' }),
+  );
+  // Kind pill (rename/generated/format/whitespace) — a fixed enum, safe.
+  if (chunk.noise) {
+    append(
+      summary,
+      makeEl(doc, 'span', {
+        text: chunk.noise.kind,
+        className: 'prnr-noise-kind',
+        attrs: { 'data-noise-kind': chunk.noise.kind },
+      }),
+    );
+  }
+  append(details, summary);
+
+  // Body: the "why demoted" reason (textContent) + provenance badge.
+  const body = makeEl(doc, 'div', { className: 'prnr-noise-body', attrs: { part: 'noise-reason' } });
+  if (chunk.noise) {
+    append(
+      body,
+      makeEl(doc, 'span', { text: chunk.noise.reason, className: 'prnr-noise-reason' }),
+      provenanceBadge(doc, chunk.noise.provenance),
+    );
+  }
+  append(details, body);
+  return details;
+}
+
+/** Labels for the order toggle button, per mode (R5). */
+export function orderToggleLabel(mode: OrderMode): string {
+  return mode === 'causal'
+    ? 'Order: Causal (why) — switch to Commit'
+    : 'Order: Commit (when) — switch to Causal';
+}
+
+/**
+ * Build a `<button>` with safe text + a stable `data-action`. `onClick`, when
+ * supported by the environment, is wired via addEventListener (feature-detected
+ * so the stub — which has no addEventListener — simply renders a static button).
+ */
+export function makeButton(
+  doc: MinimalDocument,
+  opts: { text: string; action: string; onClick?: () => void; className?: string },
+): El {
+  const btn = makeEl(doc, 'button', {
+    text: opts.text,
+    className: opts.className ?? 'prnr-btn',
+    attrs: { type: 'button', 'data-action': opts.action, part: 'control' },
+  });
+  const withListener = btn as unknown as {
+    addEventListener?: (type: string, handler: () => void) => void;
+  };
+  if (opts.onClick && typeof withListener.addEventListener === 'function') {
+    withListener.addEventListener('click', opts.onClick);
+  }
+  return btn;
+}

@@ -1,0 +1,489 @@
+/**
+ * U6 — Reader controller (navigation state + keyboard + render orchestration).
+ *
+ * Owns the mutable reading state over an immutable manifest and re-renders the
+ * shadow-DOM overlay on every change:
+ *  - the active {@link OrderMode} (causal ↔ commit toggle, R5);
+ *  - the current index into the main-flow walk (next/prev, R10);
+ *  - skip-to-next-important (jumps to the top-ranked *unreviewed* chunk, past
+ *    noise, R10);
+ *  - which noise nodes are expanded (R9);
+ *  - which chunks are "reviewed" — a v1 marker the reader can toggle so
+ *    skip-to-important advances; the authoritative verdict capture is U7, which
+ *    attaches to the per-chunk hook this controller renders.
+ *
+ * Keyboard-first (plan §U6). The controller installs ONE keydown listener on the
+ * container (feature-detected) and maps keys to the same methods the on-screen
+ * controls call, so mouse and keyboard are equivalent.
+ *
+ * The controller defers every decision to the pure functions in `model.ts` and
+ * all DOM creation to `view.ts` — it holds no PR strings itself and never calls
+ * innerHTML, preserving the U6 XSS guarantee.
+ */
+
+import type { NarrativeManifest } from '../../manifest-model/schema.js';
+import {
+  buildWhy,
+  clampIndex,
+  nextIndex,
+  prevIndex,
+  projectManifest,
+  skipToImportantIndex,
+  type OrderMode,
+  type ReaderProjection,
+} from './model.js';
+import {
+  append,
+  makeButton,
+  makeEl,
+  orderToggleLabel,
+  ownerDocumentOf,
+  renderChunkCard,
+  renderNoiseNode,
+  READER_PART,
+  CHUNK_ID_ATTR,
+} from './view.js';
+
+/** The container the Reader renders into (a ShadowRoot in production). */
+export type ReaderContainer = ShadowRoot | HTMLElement;
+
+/** The keyboard map (documented so tests and the help line stay in sync). */
+export const KEY_BINDINGS = {
+  /** Advance one chunk in the linear walk. */
+  next: ['j', 'ArrowDown'],
+  /** Go back one chunk in the linear walk. */
+  prev: ['k', 'ArrowUp'],
+  /** Skip to the next important (top-ranked, unreviewed) chunk. */
+  skip: ['n', ' '],
+  /** Toggle the causal ↔ commit order. */
+  toggleOrder: ['o'],
+  /** Expand/collapse ALL noise nodes. */
+  toggleNoise: ['e'],
+  /** Mark/unmark the current chunk reviewed (advances skip; U7 owns verdicts). */
+  toggleReviewed: ['r'],
+} as const;
+
+/** Human-readable keyboard help, derived from {@link KEY_BINDINGS}. */
+export const KEYBOARD_HELP =
+  'j/↓ next · k/↑ prev · n/space skip to important · o order · e expand noise · r mark reviewed';
+
+/** Reverse-lookup: a key → the action name it triggers (first match wins). */
+function actionForKey(key: string): keyof typeof KEY_BINDINGS | undefined {
+  for (const action of Object.keys(KEY_BINDINGS) as Array<keyof typeof KEY_BINDINGS>) {
+    if ((KEY_BINDINGS[action] as readonly string[]).includes(key)) return action;
+  }
+  return undefined;
+}
+
+/**
+ * The Reader controller. Construct with a container + manifest, then it renders
+ * immediately. Public methods mutate state and re-render; they are also the
+ * targets of the keyboard map and the on-screen controls, so every capability
+ * is reachable by mouse AND keyboard (plan §U6 keyboard-first).
+ */
+export class ReaderController {
+  readonly #container: ReaderContainer;
+  readonly #manifest: NarrativeManifest;
+  #order: OrderMode = 'causal';
+  #index = 0;
+  readonly #expandedNoise = new Set<string>();
+  readonly #reviewed = new Set<string>();
+  #projection: ReaderProjection;
+  #disposeKeydown: (() => void) | undefined;
+
+  constructor(container: ReaderContainer, manifest: NarrativeManifest) {
+    this.#container = container;
+    this.#manifest = manifest;
+    this.#projection = projectManifest(manifest, this.#order);
+    // Seed reviewed-set from any verdicts already recorded (U7/U8 populate these).
+    for (const v of manifest.verdicts) this.#reviewed.add(v.chunkId);
+    this.#index = this.#projection.main.length > 0 ? 0 : -1;
+    this.#installKeyboard();
+    this.render();
+  }
+
+  // --- queryable state (also the U7 hook surface) ------------------------
+
+  /** The id of the currently-active main-flow chunk, or `undefined` if none. */
+  get currentChunkId(): string | undefined {
+    const entry = this.#projection.main[this.#index];
+    return entry?.chunk.id;
+  }
+
+  /** The active order mode (R5). */
+  get order(): OrderMode {
+    return this.#order;
+  }
+
+  /** The current index into the main-flow walk (`-1` when empty). */
+  get index(): number {
+    return this.#index;
+  }
+
+  /** Number of walkable (non-noise) chunks in the active order. */
+  get mainCount(): number {
+    return this.#projection.main.length;
+  }
+
+  /** Whether a chunk id has been marked reviewed (U7 verdicts also count). */
+  isReviewed(chunkId: string): boolean {
+    return this.#reviewed.has(chunkId);
+  }
+
+  // --- navigation (R10) --------------------------------------------------
+
+  /** Advance one chunk in the linear walk. */
+  next(): void {
+    this.#index = nextIndex(this.#index, this.#projection.main.length);
+    this.render();
+  }
+
+  /** Go back one chunk in the linear walk. */
+  prev(): void {
+    this.#index = prevIndex(this.#index, this.#projection.main.length);
+    this.render();
+  }
+
+  /**
+   * Skip to the next important chunk: the highest-scored UNREVIEWED chunk in the
+   * main flow after the current position (wrapping), skipping noise (which is
+   * not in `main`). No-op when nothing unreviewed remains.
+   */
+  skipToNextImportant(): void {
+    this.#index = skipToImportantIndex(this.#projection.main, this.#index, (id) =>
+      this.#reviewed.has(id),
+    );
+    this.render();
+  }
+
+  /** Select a specific chunk by id (used by clicks / the U7 hook). */
+  selectChunk(chunkId: string): void {
+    const idx = this.#projection.main.findIndex((e) => e.chunk.id === chunkId);
+    if (idx >= 0) {
+      this.#index = idx;
+      this.render();
+    }
+  }
+
+  // --- order toggle (R5) -------------------------------------------------
+
+  /**
+   * Toggle causal ↔ commit order and re-sequence the walk, keeping the SAME
+   * chunk selected (so the reviewer does not lose their place when the order
+   * changes). Falls back to clamping if the current chunk is absent in the new
+   * order (it always is present — only the position differs).
+   */
+  toggleOrder(): void {
+    const currentId = this.currentChunkId;
+    this.#order = this.#order === 'causal' ? 'commit' : 'causal';
+    this.#projection = projectManifest(this.#manifest, this.#order);
+    if (currentId !== undefined) {
+      const idx = this.#projection.main.findIndex((e) => e.chunk.id === currentId);
+      this.#index = idx >= 0 ? idx : clampIndex(this.#index, this.#projection.main.length);
+    } else {
+      this.#index = this.#projection.main.length > 0 ? 0 : -1;
+    }
+    this.render();
+  }
+
+  // --- noise (R9) --------------------------------------------------------
+
+  /** Expand or collapse a single noise node by chunk id. */
+  toggleNoiseNode(chunkId: string): void {
+    if (this.#expandedNoise.has(chunkId)) this.#expandedNoise.delete(chunkId);
+    else this.#expandedNoise.add(chunkId);
+    this.render();
+  }
+
+  /** Expand every noise node if any is collapsed; otherwise collapse all. */
+  toggleAllNoise(): void {
+    const allExpanded =
+      this.#projection.noise.length > 0 &&
+      this.#projection.noise.every((e) => this.#expandedNoise.has(e.chunk.id));
+    if (allExpanded) {
+      this.#expandedNoise.clear();
+    } else {
+      for (const e of this.#projection.noise) this.#expandedNoise.add(e.chunk.id);
+    }
+    this.render();
+  }
+
+  /** Whether a given noise node is currently expanded. */
+  isNoiseExpanded(chunkId: string): boolean {
+    return this.#expandedNoise.has(chunkId);
+  }
+
+  // --- reviewed marker (v1; U7 owns authoritative verdicts) --------------
+
+  /** Toggle the reviewed marker for the current chunk (advances skip target). */
+  toggleCurrentReviewed(): void {
+    const id = this.currentChunkId;
+    if (id === undefined) return;
+    if (this.#reviewed.has(id)) this.#reviewed.delete(id);
+    else this.#reviewed.add(id);
+    this.render();
+  }
+
+  // --- keyboard ----------------------------------------------------------
+
+  /** Dispatch a raw key to its action (public so tests can drive it directly). */
+  handleKey(key: string): boolean {
+    const action = actionForKey(key);
+    if (!action) return false;
+    switch (action) {
+      case 'next':
+        this.next();
+        return true;
+      case 'prev':
+        this.prev();
+        return true;
+      case 'skip':
+        this.skipToNextImportant();
+        return true;
+      case 'toggleOrder':
+        this.toggleOrder();
+        return true;
+      case 'toggleNoise':
+        this.toggleAllNoise();
+        return true;
+      case 'toggleReviewed':
+        this.toggleCurrentReviewed();
+        return true;
+      default: {
+        const exhaustive: never = action;
+        return Boolean(exhaustive);
+      }
+    }
+  }
+
+  /** Install the single keydown listener on the container (feature-detected). */
+  #installKeyboard(): void {
+    const target = this.#container as unknown as {
+      addEventListener?: (type: string, handler: (ev: KeyboardEvent) => void) => void;
+      removeEventListener?: (type: string, handler: (ev: KeyboardEvent) => void) => void;
+    };
+    if (typeof target.addEventListener !== 'function') return;
+    const handler = (ev: KeyboardEvent): void => {
+      // Never hijack keys while the user types into a field (U7 note fields).
+      const t = ev.target as { tagName?: string; isContentEditable?: boolean } | null;
+      const tag = t?.tagName?.toUpperCase();
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || t?.isContentEditable) return;
+      const handled = this.handleKey(ev.key);
+      if (handled && typeof ev.preventDefault === 'function') ev.preventDefault();
+    };
+    target.addEventListener('keydown', handler);
+    this.#disposeKeydown = () => target.removeEventListener?.('keydown', handler);
+  }
+
+  /** Remove listeners (used by tests / re-mount). */
+  dispose(): void {
+    this.#disposeKeydown?.();
+    this.#disposeKeydown = undefined;
+  }
+
+  // --- rendering ---------------------------------------------------------
+
+  /** Re-render the whole overlay from current state. Idempotent. */
+  render(): void {
+    const doc = ownerDocumentOf(this.#container);
+    const container = this.#container as unknown as {
+      replaceChildren: (...nodes: unknown[]) => void;
+      appendChild: (n: unknown) => unknown;
+    };
+    container.replaceChildren();
+
+    const root = makeEl(doc, 'section', {
+      className: 'prnr-reader',
+      attrs: { part: READER_PART, 'data-order': this.#order },
+    });
+
+    append(root, this.#renderHeader(doc), this.#renderToolbar(doc));
+
+    // Empty PR.
+    if (this.#projection.main.length === 0 && this.#projection.noise.length === 0) {
+      append(
+        root,
+        makeEl(doc, 'p', {
+          text: 'This pull request has no changes to review.',
+          className: 'prnr-empty',
+          attrs: { part: 'empty' },
+        }),
+      );
+      container.appendChild(root);
+      return;
+    }
+
+    append(root, this.#renderCurrentChunk(doc), this.#renderNoiseSection(doc));
+    container.appendChild(root);
+    this.#focusCurrent();
+  }
+
+  /** Title + PR identity + keyboard help line. */
+  #renderHeader(doc: Parameters<typeof makeEl>[0]): HTMLElement {
+    const header = makeEl(doc, 'header', { className: 'prnr-header', attrs: { part: 'header' } });
+    append(header, makeEl(doc, 'h1', { text: 'PR Narrative Reader', className: 'prnr-title' }));
+    // PR identity — owner/repo/#number are GitHub-derived; textContent-safe.
+    const pr = this.#manifest.pr;
+    append(
+      header,
+      makeEl(doc, 'p', {
+        text: `${pr.owner}/${pr.repo} #${pr.number}`,
+        className: 'prnr-pr',
+        attrs: { part: 'pr-ref' },
+      }),
+    );
+    append(
+      header,
+      makeEl(doc, 'p', { text: KEYBOARD_HELP, className: 'prnr-help', attrs: { part: 'help' } }),
+    );
+    return header;
+  }
+
+  /** Navigation + order + noise controls (each mirrors a key binding). */
+  #renderToolbar(doc: Parameters<typeof makeEl>[0]): HTMLElement {
+    const bar = makeEl(doc, 'nav', { className: 'prnr-toolbar', attrs: { part: 'toolbar' } });
+    const progress =
+      this.#projection.main.length > 0
+        ? `${this.#index + 1} / ${this.#projection.main.length}`
+        : '0 / 0';
+    append(
+      bar,
+      makeEl(doc, 'span', {
+        text: progress,
+        className: 'prnr-progress',
+        attrs: { part: 'progress' },
+      }),
+      makeButton(doc, { text: '‹ Prev (k)', action: 'prev', onClick: () => this.prev() }),
+      makeButton(doc, { text: 'Next (j) ›', action: 'next', onClick: () => this.next() }),
+      makeButton(doc, {
+        text: 'Skip to important (n)',
+        action: 'skip',
+        onClick: () => this.skipToNextImportant(),
+      }),
+      makeButton(doc, {
+        text: orderToggleLabel(this.#order),
+        action: 'toggle-order',
+        onClick: () => this.toggleOrder(),
+      }),
+    );
+    if (this.#projection.noise.length > 0) {
+      append(
+        bar,
+        makeButton(doc, {
+          text: `Toggle noise (e) [${this.#projection.noise.length}]`,
+          action: 'toggle-noise',
+          onClick: () => this.toggleAllNoise(),
+        }),
+      );
+    }
+    return bar;
+  }
+
+  /** The current chunk card (or a "reviewed everything" note). */
+  #renderCurrentChunk(doc: Parameters<typeof makeEl>[0]): HTMLElement {
+    const wrap = makeEl(doc, 'div', { className: 'prnr-flow', attrs: { part: 'flow' } });
+    const entry = this.#projection.main[this.#index];
+    if (!entry) {
+      // main is empty (all-noise PR) — nothing to walk.
+      append(
+        wrap,
+        makeEl(doc, 'p', {
+          text: 'No substantive chunks — everything here is mechanical (see noise below).',
+          className: 'prnr-flow-empty',
+        }),
+      );
+      return wrap;
+    }
+    const chunk = entry.chunk;
+    const why = buildWhy(chunk, this.#index + 1, this.#projection.main.length);
+    const card = renderChunkCard(doc, chunk, {
+      position: this.#index + 1,
+      total: this.#projection.main.length,
+      isCurrent: true,
+      why,
+    });
+    // Reviewed marker line — reflects state; the U7 verdict controls mount here.
+    const reviewed = this.#reviewed.has(chunk.id);
+    append(
+      card,
+      makeEl(doc, 'p', {
+        text: reviewed ? 'Marked reviewed ✓' : 'Not yet reviewed',
+        className: reviewed ? 'prnr-reviewed prnr-reviewed-yes' : 'prnr-reviewed',
+        attrs: { part: 'reviewed-state', 'data-reviewed': reviewed ? 'true' : 'false' },
+      }),
+      makeButton(doc, {
+        text: reviewed ? 'Unmark reviewed (r)' : 'Mark reviewed (r)',
+        action: 'toggle-reviewed',
+        onClick: () => this.toggleCurrentReviewed(),
+      }),
+    );
+    append(wrap, card);
+    return wrap;
+  }
+
+  /** The collapsed noise pile (R9), each node expandable to its reason. */
+  #renderNoiseSection(doc: Parameters<typeof makeEl>[0]): HTMLElement {
+    const section = makeEl(doc, 'section', {
+      className: 'prnr-noise-section',
+      attrs: { part: 'noise-section' },
+    });
+    if (this.#projection.noise.length === 0) return section;
+
+    append(
+      section,
+      makeEl(doc, 'h2', {
+        text: `Collapsed as mechanical noise (${this.#projection.noise.length})`,
+        className: 'prnr-noise-heading',
+      }),
+    );
+    for (const entry of this.#projection.noise) {
+      const node = renderNoiseNode(doc, entry.chunk, {
+        expanded: this.#expandedNoise.has(entry.chunk.id),
+      });
+      // Wire the disclosure's toggle when the environment supports it; the stub
+      // simply renders a static <details> and tests call toggleNoiseNode directly.
+      const withListener = node as unknown as {
+        addEventListener?: (type: string, handler: () => void) => void;
+      };
+      if (typeof withListener.addEventListener === 'function') {
+        withListener.addEventListener('toggle', () => {
+          // Reflect the native disclosure state back into the controller without
+          // a full re-render loop (guard against feedback by only syncing state).
+          this.#syncNoiseExpansion(entry.chunk.id, node);
+        });
+      }
+      append(section, node);
+    }
+    return section;
+  }
+
+  /** Read a native <details> open state back into the expanded set. */
+  #syncNoiseExpansion(chunkId: string, node: unknown): void {
+    const open = (node as { open?: boolean }).open === true;
+    if (open) this.#expandedNoise.add(chunkId);
+    else this.#expandedNoise.delete(chunkId);
+  }
+
+  /** Move focus to the current chunk card (feature-detected; a11y + keyboard). */
+  #focusCurrent(): void {
+    const id = this.currentChunkId;
+    if (id === undefined) return;
+    const container = this.#container as unknown as {
+      querySelector?: (sel: string) => { focus?: () => void } | null;
+    };
+    if (typeof container.querySelector !== 'function') return;
+    // Attribute selector uses only our own id value; escape quotes defensively.
+    const safeId = id.replace(/["\\]/g, '\\$&');
+    const el = container.querySelector(`[${CHUNK_ID_ATTR}="${safeId}"]`);
+    el?.focus?.();
+  }
+}
+
+/**
+ * Mount the Reader into a container and return the controller (so callers — and
+ * later U7 — can drive it programmatically). This is the single entry point
+ * `renderManifest` calls.
+ */
+export function mountReader(container: ReaderContainer, manifest: NarrativeManifest): ReaderController {
+  return new ReaderController(container, manifest);
+}

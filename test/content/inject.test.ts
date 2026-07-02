@@ -118,15 +118,21 @@ describe('ensureOverlayHost (shadow DOM + de-dupe)', () => {
   });
 });
 
-describe('renderManifest (U6 seam placeholder)', () => {
-  it('renders the chunk count as textContent (no innerHTML)', () => {
+describe('renderManifest (U6 Reader UI seam)', () => {
+  it('mounts the Reader UI, rendering PR-derived strings as textContent (no innerHTML)', () => {
     const doc = new FakeDocument();
     const host = doc.createElement('div');
     const root = host.attachShadow({ mode: 'open' }) as unknown as FakeShadowRoot;
 
     renderManifest(root as unknown as ShadowRoot, manifest());
-    expect(root.collectText()).toContain('1 chunk');
-    expect(root.collectText()).toContain('octocat/hello-world#42');
+    const text = root.collectText();
+    // U6 replaces the U2 placeholder: the Reader header + the single chunk's
+    // title/path render via textContent. (Detailed behavior lives in the
+    // test/content/ui/ suites; here we just prove the seam mounts the UI.)
+    expect(text).toContain('PR Narrative Reader');
+    expect(text).toContain('octocat/hello-world #42');
+    expect(text).toContain('Entry point'); // chunk title
+    expect(text).toContain('src/index.ts'); // chunk path
   });
 });
 
@@ -143,7 +149,9 @@ describe('mountOverlay (content↔SW round-trip)', () => {
     expect(mounted).toBe(true);
     expect(messenger.calls).toBe(1);
     const host = doc.getElementById(OVERLAY_HOST_ID);
-    expect(host?.shadowRoot?.collectText()).toContain('1 chunk');
+    // The SW-returned manifest is handed to the U6 Reader UI, which renders the
+    // chunk's title (textContent) into the shadow overlay.
+    expect(host?.shadowRoot?.collectText()).toContain('Entry point');
   });
 
   it('is a no-op off a PR page', async () => {

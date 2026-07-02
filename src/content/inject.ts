@@ -27,6 +27,7 @@ import {
   type PrCoordinates,
 } from '../background/messages.js';
 import type { NarrativeManifest } from '../manifest-model/schema.js';
+import { mountReader } from './ui/index.js';
 
 /** The id of the shadow-DOM host element the overlay mounts into. */
 export const OVERLAY_HOST_ID = 'pr-narrative-reader-root';
@@ -84,33 +85,21 @@ export function prKey(coords: { owner: string; repo: string; number: number }): 
 
 /**
  * SEAM for U6. Given the overlay's shadow-DOM container and a built manifest,
- * render the navigable Reader UI. U2 ships the minimal placeholder below (chunk
- * count only); U6 replaces the BODY of this function with walk / skip /
- * why-panel / provenance UI. The SIGNATURE is the contract U6 must keep.
+ * render the navigable Reader UI: linear walk + skip-to-important over the ranked
+ * sequence, per-chunk why-panel, provenance badges, collapsed noise, and the
+ * causal/commit order toggle — keyboard-first (plan §U6, R10/R11/R3/R5/R9). The
+ * SIGNATURE is the contract kept from U2; the body now delegates to the Reader
+ * controller under `./ui/`.
  *
  * SECURITY (enforced from U2): all PR-derived strings render via `textContent` /
- * safe DOM APIs — never `innerHTML` with unescaped PR content (KTD, U6).
+ * safe DOM APIs — never `innerHTML` with unescaped PR content (KTD, U6). The
+ * `./ui/` modules uphold this; `renderManifest` merely mounts them.
  */
 export function renderManifest(container: ShadowRoot | HTMLElement, manifest: NarrativeManifest): void {
-  // Clear any prior render (idempotent).
-  container.replaceChildren();
-
-  const doc = container.ownerDocument ?? document;
-  const panel = doc.createElement('section');
-  panel.setAttribute('part', 'panel');
-
-  const heading = doc.createElement('h2');
-  heading.textContent = 'PR Narrative Reader';
-  panel.appendChild(heading);
-
-  const summary = doc.createElement('p');
-  // textContent only — never innerHTML with PR-derived data.
-  summary.textContent = `${manifest.chunks.length} chunk${
-    manifest.chunks.length === 1 ? '' : 's'
-  } for ${manifest.pr.owner}/${manifest.pr.repo}#${manifest.pr.number}. (Reader UI: U6.)`;
-  panel.appendChild(summary);
-
-  container.appendChild(panel);
+  // `mountReader` clears the container and paints the Reader; it returns the
+  // controller, which exposes the current-chunk id + per-chunk hook that U7's
+  // verdict controls attach to (see `content/ui/reader.ts`).
+  mountReader(container, manifest);
 }
 
 /** Render a lightweight status line (loading / error) into the container. */

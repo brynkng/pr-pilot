@@ -1,0 +1,17 @@
+/**
+ * U6 — Reader UI barrel.
+ *
+ * Public surface of the Reader UI, consumed by `content/inject.ts`'s
+ * {@link renderManifest} seam (and, later, by U7 to attach verdict controls to
+ * the per-chunk hook the controller exposes). Keeping the entry point here means
+ * `inject.ts` imports one module and never reaches into the internals.
+ */
+
+export { mountReader, ReaderController, KEY_BINDINGS, KEYBOARD_HELP } from './reader.js';
+export type { ReaderContainer } from './reader.js';
+export {
+  CHUNK_ID_ATTR,
+  CURRENT_CHUNK_ATTR,
+  READER_PART,
+} from './view.js';
+export type { OrderMode } from './model.js';
