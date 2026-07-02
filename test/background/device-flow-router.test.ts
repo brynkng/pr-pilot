@@ -27,6 +27,10 @@ import {
 } from '../../src/background/messages.js';
 import type { PatTokenProvider } from '../../src/background/github/auth.js';
 import type { PollResult, RequestDeviceCodeResult } from '../../src/background/github/device-flow.js';
+import {
+  readPendingUserCode,
+  type PendingCodeStorage,
+} from '../../src/background/github/pending-code.js';
 import { FakeStorageArea, installChromeStorage, uninstallChrome } from './github/helpers.js';
 
 afterEach(() => uninstallChrome());
@@ -52,8 +56,16 @@ function deviceFlowDeps(options: {
   code?: RequestDeviceCodeResult;
   poll?: (signal: AbortSignal) => Promise<PollResult>;
   provider?: PatTokenProvider;
-}): { deps: SwDeps; provider: PatTokenProvider; sawSignal: { current?: AbortSignal } } {
+  pendingCodeStorage?: PendingCodeStorage;
+}): {
+  deps: SwDeps;
+  provider: PatTokenProvider;
+  sawSignal: { current?: AbortSignal };
+  pendingCodeStorage: PendingCodeStorage;
+} {
   const provider = options.provider ?? stubProvider();
+  const pendingCodeStorage =
+    options.pendingCodeStorage ?? (new FakeStorageArea() as unknown as PendingCodeStorage);
   const sawSignal: { current?: AbortSignal } = {};
   const deviceFlow: DeviceFlowDeps = {
     resolveClientId: async () => options.clientId,
@@ -73,6 +85,7 @@ function deviceFlowDeps(options: {
       return options.poll ? options.poll(signal) : { status: 'connected', scope: 'repo', tokenType: 'bearer' };
     },
     tokenProvider: provider,
+    pendingCodeStorage,
   };
   // Only the device-flow slice is exercised here; the rest throw if touched.
   const deps: SwDeps = {
@@ -88,7 +101,7 @@ function deviceFlowDeps(options: {
     },
     deviceFlow,
   };
-  return { deps, provider, sawSignal };
+  return { deps, provider, sawSignal, pendingCodeStorage };
 }
 
 describe('handleOptionsRequest — START_DEVICE_FLOW', () => {
@@ -142,6 +155,34 @@ describe('handleOptionsRequest — START_DEVICE_FLOW', () => {
     if (!response.ok) expect(response.reason).toBe('no_client_id');
   });
 
+  it('publishes the pending user_code to storage for the autofill content script', async () => {
+    // A poll that never resolves keeps the flow "pending" so the code stays set.
+    const { deps, pendingCodeStorage } = deviceFlowDeps({
+      clientId: 'Iv1.client',
+      poll: () => new Promise<PollResult>(() => {}),
+    });
+
+    await handleOptionsRequest({ type: START_DEVICE_FLOW, target: 'sw-options' }, deps);
+
+    const pending = await readPendingUserCode(pendingCodeStorage);
+    expect(pending?.code).toBe('WDJB-MJHT');
+  });
+
+  it('clears the pending user_code on a terminal poll outcome', async () => {
+    // A poll that resolves terminally (denied) must clear the published code.
+    const { deps, pendingCodeStorage } = deviceFlowDeps({
+      clientId: 'Iv1.client',
+      poll: async () => ({ status: 'denied' }),
+    });
+
+    await handleOptionsRequest({ type: START_DEVICE_FLOW, target: 'sw-options' }, deps);
+
+    // The terminal `.finally` clears asynchronously; wait for it.
+    await vi.waitFor(async () =>
+      expect(await readPendingUserCode(pendingCodeStorage)).toBeUndefined(),
+    );
+  });
+
   it('uses an explicit clientId from the request over the resolved one', async () => {
     let seenClientId: string | undefined;
     const provider = stubProvider();
@@ -162,6 +203,7 @@ describe('handleOptionsRequest — START_DEVICE_FLOW', () => {
       },
       pollForAccessToken: async () => ({ status: 'expired' }),
       tokenProvider: provider,
+      pendingCodeStorage: new FakeStorageArea() as unknown as PendingCodeStorage,
     };
     const deps: SwDeps = {
       fetchRawPrData: async () => ({}) as never,
@@ -208,6 +250,7 @@ describe('handleOptionsRequest — START_DEVICE_FLOW', () => {
           });
         }),
       tokenProvider: provider,
+      pendingCodeStorage: new FakeStorageArea() as unknown as PendingCodeStorage,
     };
     const deps: SwDeps = {
       fetchRawPrData: async () => ({}) as never,

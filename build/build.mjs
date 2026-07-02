@@ -139,6 +139,9 @@ await esbuild.build({
 const entryBundles = [
   { in: 'src/background/index.ts', out: resolve(backgroundDistDir, 'index.js') },
   { in: 'src/content/inject.ts', out: resolve(contentDistDir, 'inject.js') },
+  // The device-page autofill content script (zero-typing connect) — matched to
+  // github.com/login/device* in the manifests, emitted as content/device-autofill.js.
+  { in: 'src/content/device-autofill.ts', out: resolve(contentDistDir, 'device-autofill.js') },
   { in: 'src/options/index.ts', out: resolve(optionsDistDir, 'index.js') },
 ];
 

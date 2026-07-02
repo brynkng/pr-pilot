@@ -20,6 +20,11 @@
       "matches": ["https://github.com/*/*/pull/*"],
       "js": ["content/inject.js"],
       "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://github.com/login/device*"],
+      "js": ["content/device-autofill.js"],
+      "run_at": "document_idle"
     }
   ],
   "options_ui": {

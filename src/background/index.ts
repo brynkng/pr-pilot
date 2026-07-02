@@ -36,6 +36,11 @@ import {
   type PollResult,
   type RequestDeviceCodeResult,
 } from './github/device-flow.js';
+import {
+  clearPendingUserCode,
+  setPendingUserCode,
+  type PendingCodeStorage,
+} from './github/pending-code.js';
 import { analyzeInOffscreen } from './offscreen-host.js';
 import {
   isContentToSwRequest,
@@ -115,6 +120,12 @@ export interface DeviceFlowDeps {
   }) => Promise<PollResult>;
   /** Provider used to report connection state (a token is stored). */
   tokenProvider: PatTokenProvider;
+  /**
+   * Where the pending display `user_code` is written for the `device-autofill`
+   * content script (zero-typing connect). Shared `chrome.storage.local` surface;
+   * injectable so tests observe the set/clear without a real storage area.
+   */
+  pendingCodeStorage: PendingCodeStorage;
 }
 
 export async function buildManifest(
@@ -155,6 +166,10 @@ function productionDeviceFlowDeps(): DeviceFlowDeps {
       persist: (token: string) => provider().persist(token),
       clear: () => provider().clear(),
     } as PatTokenProvider,
+    // The non-secret display user_code is shared with the content script via the
+    // default `chrome.storage.local` area (readable from the page world), NOT the
+    // trusted-only PAT store — see pending-code.ts.
+    pendingCodeStorage: browser.storage.local as unknown as PendingCodeStorage,
   };
 }
 
@@ -204,8 +219,11 @@ export async function startDeviceFlow(
   deps: SwDeps,
 ): Promise<StartDeviceFlowResponse> {
   const flow = resolveDeviceFlowDeps(deps);
-  // Abort any prior in-flight poll before starting a new flow.
+  // Abort any prior in-flight poll before starting a new flow, and clear any
+  // stale pending user_code so the autofill content script never fills a code
+  // from a superseded flow (a fresh one is written below once we have it).
   deviceFlowSession?.controller.abort();
+  await clearPendingUserCode(flow.pendingCodeStorage);
 
   const clientId = request.clientId?.trim()
     ? request.clientId.trim()
@@ -228,6 +246,11 @@ export async function startDeviceFlow(
   const { data } = codeResult;
   const controller = new AbortController();
   deviceFlowSession = { status: { state: 'pending' }, controller };
+
+  // Publish the short display user_code for the `device-autofill` content script
+  // to read on `github.com/login/device` (zero-typing connect). This is the
+  // non-secret user_code only; the device_code stays in the SW.
+  await setPendingUserCode(data.userCode, flow.pendingCodeStorage);
 
   // Poll in the background; the options page reads progress via GET_DEVICE_FLOW_STATUS.
   // `void` the promise deliberately: startDeviceFlow returns as soon as the code
@@ -252,6 +275,15 @@ export async function startDeviceFlow(
         state: 'error',
         error: err instanceof Error ? err.message : String(err),
       };
+    })
+    // Every terminal poll outcome (connected / denied / expired / aborted /
+    // error) ends this flow — the pending user_code is now spent, so clear it so
+    // a later unrelated visit to the device page never auto-fills a dead code. A
+    // superseding flow already cleared+rewrote it; skip so we don't wipe the new
+    // one. Best-effort: a failed clear must not surface as an unhandled rejection.
+    .finally(() => {
+      if (deviceFlowSession !== session) return;
+      void clearPendingUserCode(flow.pendingCodeStorage).catch(() => {});
     });
 
   const response: StartDeviceFlowResponse = {
