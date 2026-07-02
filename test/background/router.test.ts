@@ -12,14 +12,27 @@ import { describe, expect, it, vi } from 'vitest';
 // The real webextension-polyfill throws at import unless chrome.runtime.id is
 // set; mock it with a lazy delegate to whatever chrome the test installs.
 vi.mock('webextension-polyfill', () => import('../_polyfill-mock.js'));
-import { buildManifest, handleRequest, type SwDeps } from '../../src/background/index.js';
+import {
+  buildManifest,
+  handleRequest,
+  type DeviceFlowDeps,
+  type SwDeps,
+} from '../../src/background/index.js';
 import {
   GET_MANIFEST,
+  GET_PENDING_DEVICE_CODE,
   GET_REVIEW_STATE,
   SAVE_REVIEW_STATE,
   SUBMIT_REVIEW,
   type ContentToSwRequest,
+  type GetPendingDeviceCodeResponse,
 } from '../../src/background/messages.js';
+import {
+  clearPendingUserCode,
+  setPendingUserCode,
+  type PendingCodeStorage,
+} from '../../src/background/github/pending-code.js';
+import type { PatTokenProvider } from '../../src/background/github/auth.js';
 import type { RawPrData } from '../../src/background/github/pulls.js';
 import type { GithubClient } from '../../src/background/github/client.js';
 import type { SubmitVerdictReviewParams } from '../../src/background/github/reviews.js';
@@ -102,8 +115,8 @@ describe('handleRequest (content↔SW round-trip)', () => {
       coordinates: { owner: PR.owner, repo: PR.repo, number: PR.number },
     };
     const response = await handleRequest(request, deps);
-    expect(response.ok).toBe(true);
-    if (response.ok && 'manifest' in response) {
+    expect('ok' in response && response.ok).toBe(true);
+    if ('ok' in response && response.ok && 'manifest' in response) {
       expect(response.manifest.pr.number).toBe(42);
       expect(response.manifest.chunks).toHaveLength(1);
     }
@@ -124,8 +137,8 @@ describe('handleRequest (content↔SW round-trip)', () => {
       { type: GET_MANIFEST, target: 'sw', coordinates: { owner: 'o', repo: 'r', number: 1 } },
       deps,
     );
-    expect(response.ok).toBe(false);
-    if (!response.ok) expect(response.error).toMatch(/rate limited/);
+    expect('ok' in response && response.ok).toBe(false);
+    if ('ok' in response && !response.ok) expect(response.error).toMatch(/rate limited/);
   });
 
   it('round-trips review state through storage (save then get)', async () => {
@@ -142,11 +155,11 @@ describe('handleRequest (content↔SW round-trip)', () => {
       { type: SAVE_REVIEW_STATE, target: 'sw', pr: PR, verdicts },
       deps,
     );
-    expect(saveResp.ok).toBe(true);
+    expect('ok' in saveResp && saveResp.ok).toBe(true);
 
     const getResp = await handleRequest({ type: GET_REVIEW_STATE, target: 'sw', pr: PR }, deps);
-    expect(getResp.ok).toBe(true);
-    if (getResp.ok && 'state' in getResp) {
+    expect('ok' in getResp && getResp.ok).toBe(true);
+    if ('ok' in getResp && getResp.ok && 'state' in getResp) {
       expect(getResp.state.verdicts).toHaveLength(1);
       expect(getResp.state.verdicts[0]?.chunkId).toBe('c1');
     }
@@ -175,8 +188,9 @@ describe('handleRequest (content↔SW round-trip)', () => {
       deps,
     );
 
-    expect(response.ok).toBe(true);
-    if (response.ok && 'result' in response) expect(response.result.status).toBe('submitted');
+    expect('ok' in response && response.ok).toBe(true);
+    if ('ok' in response && response.ok && 'result' in response)
+      expect(response.result.status).toBe('submitted');
     // The SW forwarded the fetched files (for hunk anchoring) and a working
     // chunkId→path resolver built from the request's chunkPaths.
     expect(seenParams).toHaveLength(1);
@@ -201,7 +215,104 @@ describe('handleRequest (content↔SW round-trip)', () => {
       { type: SUBMIT_REVIEW, target: 'sw', pr: PR, verdicts: [], chunkPaths: {} },
       deps,
     );
-    expect(response.ok).toBe(false);
-    if (!response.ok) expect(response.error).toMatch(/network down/);
+    expect('ok' in response && response.ok).toBe(false);
+    if ('ok' in response && !response.ok) expect(response.error).toMatch(/network down/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// GET_PENDING_DEVICE_CODE — the SW brokers the pending display code to the
+// content script (Bug 1: content scripts can't read the trusted storage.local).
+// ---------------------------------------------------------------------------
+
+describe('handleRequest — GET_PENDING_DEVICE_CODE', () => {
+  afterEach(() => uninstallChrome());
+
+  /** Deps whose device-flow slice wires a controllable pendingCodeStorage. */
+  function depsWithPendingStorage(storage: PendingCodeStorage): SwDeps {
+    const deviceFlow: DeviceFlowDeps = {
+      resolveClientId: async () => 'Iv1.client',
+      requestDeviceCode: async () => {
+        throw new Error('not used');
+      },
+      pollForAccessToken: async () => {
+        throw new Error('not used');
+      },
+      tokenProvider: { getToken: async () => undefined } as unknown as Pick<
+        PatTokenProvider,
+        'getToken'
+      >,
+      pendingCodeStorage: storage,
+    };
+    return {
+      fetchRawPrData: async () => {
+        throw new Error('not used');
+      },
+      analyze: async () => {
+        throw new Error('not used');
+      },
+      createClient: () => ({}) as unknown as GithubClient,
+      submitReview: async () => {
+        throw new Error('not used');
+      },
+      deviceFlow,
+    };
+  }
+
+  it('returns the pending display code when one is set (never the secret device_code)', async () => {
+    const area = new FakeStorageArea();
+    const storage = area as unknown as PendingCodeStorage;
+    await setPendingUserCode('WDJB-MJHT', storage);
+
+    const response = (await handleRequest(
+      { type: GET_PENDING_DEVICE_CODE, target: 'sw' },
+      depsWithPendingStorage(storage),
+    )) as GetPendingDeviceCodeResponse;
+
+    expect(response).toEqual({ code: 'WDJB-MJHT' });
+    // Only the short display code round-trips; the response carries nothing else
+    // (no device_code / token field could leak through this shape).
+    expect(Object.keys(response)).toEqual(['code']);
+  });
+
+  it('returns { code: null } when no code is pending', async () => {
+    const area = new FakeStorageArea();
+    const storage = area as unknown as PendingCodeStorage;
+
+    const response = (await handleRequest(
+      { type: GET_PENDING_DEVICE_CODE, target: 'sw' },
+      depsWithPendingStorage(storage),
+    )) as GetPendingDeviceCodeResponse;
+
+    expect(response).toEqual({ code: null });
+  });
+
+  it('returns { code: null } for a cleared code', async () => {
+    const area = new FakeStorageArea();
+    const storage = area as unknown as PendingCodeStorage;
+    await setPendingUserCode('WDJB-MJHT', storage);
+    await clearPendingUserCode(storage);
+
+    const response = (await handleRequest(
+      { type: GET_PENDING_DEVICE_CODE, target: 'sw' },
+      depsWithPendingStorage(storage),
+    )) as GetPendingDeviceCodeResponse;
+
+    expect(response).toEqual({ code: null });
+  });
+
+  it('returns { code: null } for a stale (>TTL) code', async () => {
+    // Write a code far in the past so readPendingUserCode treats it as absent.
+    const area = new FakeStorageArea();
+    const storage = area as unknown as PendingCodeStorage;
+    await setPendingUserCode('OLDCODE0', storage, () => 0);
+
+    const response = (await handleRequest(
+      { type: GET_PENDING_DEVICE_CODE, target: 'sw' },
+      depsWithPendingStorage(storage),
+    )) as GetPendingDeviceCodeResponse;
+
+    // Date.now() is "now" (far past the epoch-0 createdAt + 15min TTL).
+    expect(response).toEqual({ code: null });
   });
 });

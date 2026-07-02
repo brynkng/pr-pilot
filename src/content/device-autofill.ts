@@ -1,30 +1,51 @@
 /**
  * Zero-typing connect: auto-fill the GitHub Device Flow `user_code` on
- * `https://github.com/login/device`.
+ * `https://github.com/login/device` (and its interstitial / code pages).
  *
  * GitHub's device flow returns NO `verification_uri_complete` and the device page
  * has NO documented `?user_code=` pre-fill — the code must be entered on the page.
- * So this content script does it for the user: it reads the pending display
- * `user_code` the service worker wrote to `chrome.storage.local` (see
- * `background/github/pending-code.ts`), fills the code input, dispatches the
- * `input` + `change` events GitHub's JS listens for, and clicks **Continue**.
+ * So this content script does it for the user. It cannot read the pending code
+ * from `chrome.storage.local` directly: the token store pins that area to
+ * `TRUSTED_CONTEXTS` (see `background/github/auth.ts`), which locks the WHOLE
+ * `storage.local` area against content scripts once a token has been persisted.
+ * Instead it asks the **service worker** (a trusted context that CAN read the
+ * area) for the pending display code via `browser.runtime.sendMessage`, fills the
+ * code field(s), dispatches the `input` + `change` events GitHub's controllers
+ * listen for, and clicks **Continue**.
  *
- * It deliberately STOPS there: it never clicks **Authorize** / **Authorize
- * application** — granting the OAuth scope must be a conscious user action.
+ * Today's flow is three pages (full navigations):
+ *  1. `…/login/device` 302→ `…/login/device/select_account` — a "Verify Session"
+ *     interstitial with a single `Continue as <user>` submit (NO code inputs). We
+ *     auto-click that submit to advance (guarded: only "continue", never
+ *     "authorize"; never when a multi-account picker is shown).
+ *  2. `…/login/device?skip_account_picker=true` — "Device Activation": EIGHT
+ *     single-char inputs `user-code-0…user-code-7` (each `maxlength=1`) plus a
+ *     Continue submit. We fill one de-hyphenated char per box and click Continue.
+ *  3. The OAuth grant page — we STOP here: we NEVER click **Authorize** /
+ *     **Authorize application**; granting the scope must be a conscious user act.
  *
- * GRACEFUL DEGRADATION: if there is no pending code (or it is stale), or the
- * expected input/button are absent, this does nothing and throws nothing — the
+ * ROBUST TIMING: the inputs (or the interstitial's Continue) can render after
+ * `document_idle`, so after confirming a pending code we install a
+ * `MutationObserver` that re-attempts on added nodes (bounded by a timeout), plus
+ * the historical `turbo:load`/`turbo:render`/`pjax:end`/`popstate` listeners.
+ *
+ * GRACEFUL DEGRADATION: with no pending code (or a stale one), or when the
+ * expected elements are absent, this does nothing and throws nothing — the
  * options page already shows the code for manual entry. Everything is guarded.
  *
- * `browser.*` (webextension-polyfill) is used for storage so the same code runs on
- * Firefox (KTD7); tests mock it with a lazy delegate to `globalThis.chrome`.
+ * `browser.*` (webextension-polyfill) is used for messaging so the same code runs
+ * on Firefox (KTD7); tests mock it with a lazy delegate to `globalThis.chrome`.
  */
 
 import browser from 'webextension-polyfill';
 import {
-  readPendingUserCode,
-  type PendingCodeStorage,
-} from '../background/github/pending-code.js';
+  GET_PENDING_DEVICE_CODE,
+  type GetPendingDeviceCodeRequest,
+  type GetPendingDeviceCodeResponse,
+} from '../background/messages.js';
+
+/** Stable console prefix so the device-page console shows exactly what happened. */
+const LOG = '[prnr-autofill]';
 
 /**
  * Button labels we must NEVER click — clicking "Authorize" would silently grant
@@ -33,19 +54,51 @@ import {
  */
 const AUTHORIZE_LABELS = ['authorize'] as const;
 
-/** Button labels that advance the device page from code-entry to the grant step. */
+/** Button labels that advance a device-flow page WITHOUT granting the scope. */
 const CONTINUE_LABELS = ['continue'] as const;
 
+/** How long the MutationObserver waits for late-rendered inputs before giving up. */
+const OBSERVE_TIMEOUT_MS = 20_000;
+
 /**
- * Marks the document once we have acted, so the SPA/`turbo:load`/`pjax` re-runs
- * (and the initial run) never double-fill or re-click. A dataset flag on
- * `documentElement` survives Turbo's in-place body swaps within the same document.
+ * Marks the document once we have actually filled the code, so the
+ * SPA/`turbo:load`/`pjax` re-runs, the observer, and the initial run never
+ * double-fill. A dataset flag on `documentElement` survives Turbo's in-place body
+ * swaps within the same document. It is set ONLY after a real fill — a
+ * no-code/no-input skip must NOT set it, so a later observer fire (or the next
+ * page's fresh document) still gets a chance.
  */
 const DONE_ATTR = 'data-prnr-device-autofilled';
 
-/** The storage surface this script reads the pending code from. */
-function defaultStorage(): PendingCodeStorage {
-  return browser.storage.local as unknown as PendingCodeStorage;
+/** The messaging surface this script needs (injectable for tests). */
+export interface DeviceCodeMessenger {
+  sendMessage(message: GetPendingDeviceCodeRequest): Promise<GetPendingDeviceCodeResponse>;
+}
+
+/** Default messenger backed by `browser.runtime.sendMessage`. */
+function defaultMessenger(): DeviceCodeMessenger {
+  return {
+    sendMessage: (message) =>
+      browser.runtime.sendMessage(message) as Promise<GetPendingDeviceCodeResponse>,
+  };
+}
+
+/**
+ * Ask the service worker for the pending display `user_code`, or `null` when
+ * absent/stale. Never throws: any messaging failure degrades to `null` (the
+ * options page still shows the code for manual entry).
+ */
+async function fetchPendingCode(messenger: DeviceCodeMessenger): Promise<string | null> {
+  try {
+    const response = await messenger.sendMessage({
+      type: GET_PENDING_DEVICE_CODE,
+      target: 'sw',
+    });
+    const code = response?.code;
+    return typeof code === 'string' && code.length > 0 ? code : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Case-insensitive: does `text` contain any of `needles` (already lower-case)? */
@@ -60,22 +113,50 @@ function isSubmit(el: HTMLButtonElement | HTMLInputElement): boolean {
   return el.getAttribute('type')?.toLowerCase() === 'submit';
 }
 
+/** The clickable text of a button or submit input: value + aria-label + text. */
+function buttonText(el: HTMLButtonElement | HTMLInputElement): string {
+  const parts = [el.getAttribute('value'), el.getAttribute('aria-label')];
+  if (el.tagName.toUpperCase() !== 'INPUT') parts.push(el.textContent);
+  return parts.filter((p): p is string => typeof p === 'string').join(' ');
+}
+
 /**
- * Find the input that should receive the user_code. GitHub has historically used
- * a single text input for the 8-char code (e.g. `WDJB-MJHT`). We prefer an
- * explicit `name="user_code"`, then any name/id/placeholder/aria hint of a
- * user/device code, then fall back to the first visible text input in the form —
- * and also collect a split two-field variant if that is what the page renders.
- *
- * Returns the ordered list of inputs to fill (one for the common case; several
- * for the split variant). Empty when nothing suitable is present.
+ * The split single-char code boxes GitHub renders on the code page:
+ * `user-code-0 … user-code-N`, matched by `id` OR `name`, sorted by the trailing
+ * numeric index so char 0 lands in box 0. Empty when the page has no such boxes.
+ */
+export function findSplitCodeInputs(root: ParentNode): HTMLInputElement[] {
+  const nodes = Array.from(
+    root.querySelectorAll<HTMLInputElement>(
+      'input[id^="user-code-"], input[name^="user-code-"]',
+    ),
+  );
+  const indexOf = (input: HTMLInputElement): number => {
+    const key = input.getAttribute('id') ?? input.getAttribute('name') ?? '';
+    const m = /user-code-(\d+)/.exec(key);
+    return m && m[1] !== undefined ? Number.parseInt(m[1], 10) : Number.MAX_SAFE_INTEGER;
+  };
+  return nodes.sort((a, b) => indexOf(a) - indexOf(b));
+}
+
+/**
+ * Find the input(s) that should receive the user_code, newest layout first:
+ *  1. the split single-char boxes `user-code-0…N` (today's Device Activation page);
+ *  2. the canonical single `name="user_code"` field (older layouts);
+ *  3. a field whose name/id/placeholder/aria hints at a user/device code.
+ * Returns the ordered list to fill (several for the split variant, one otherwise);
+ * empty when nothing suitable is present.
  */
 export function findCodeInputs(root: ParentNode): HTMLInputElement[] {
-  // 1. The canonical single field.
+  // 1. Today's split single-char boxes.
+  const split = findSplitCodeInputs(root);
+  if (split.length > 0) return split;
+
+  // 2. The canonical single field (older layouts).
   const byName = root.querySelector<HTMLInputElement>('input[name="user_code"]');
   if (byName) return [byName];
 
-  // 2. A field whose name/id/placeholder/aria-label hints at a user/device code.
+  // 3. A field whose name/id/placeholder/aria-label hints at a user/device code.
   const hinted = Array.from(root.querySelectorAll<HTMLInputElement>('input')).filter((input) => {
     const hint = [
       input.getAttribute('name'),
@@ -89,43 +170,29 @@ export function findCodeInputs(root: ParentNode): HTMLInputElement[] {
       .toLowerCase();
     return /user[-_ ]?code|device[-_ ]?code|\bcode\b/.test(hint);
   });
-  if (hinted.length > 0) return hinted;
-
-  // 3. Split two-field variant: several short single-char/segment text inputs.
-  //    Heuristic — more than one text input inside the same form.
-  const textInputs = Array.from(root.querySelectorAll<HTMLInputElement>('input')).filter(
-    (input) => {
-      const type = input.getAttribute('type');
-      return type === null || type.toLowerCase() === 'text';
-    },
-  );
-  if (textInputs.length >= 2) return textInputs;
-
-  // 4. Last resort: the first visible-ish text input.
-  const first = textInputs[0];
-  return first ? [first] : [];
+  return hinted;
 }
 
 /**
- * Find the Continue/submit button to advance the code-entry form — WITHOUT ever
- * returning an Authorize button. Prefers a submit button whose text is not
- * "Authorize"; else a button whose text is "Continue". Returns `undefined` when
- * only an Authorize (or no) button is present, so the caller stops and leaves the
- * conscious grant to the user.
+ * Find the Continue/submit button to advance a device-flow page — WITHOUT ever
+ * returning an Authorize button. Prefers a submit whose text is not "Authorize";
+ * else a control labelled "Continue" (and not "Authorize"). Returns `undefined`
+ * when only an Authorize (or no) button is present, so the caller stops and
+ * leaves the conscious grant to the user.
  */
 export function findContinueButton(root: ParentNode): HTMLButtonElement | undefined {
   const buttons = Array.from(
     root.querySelectorAll<HTMLButtonElement | HTMLInputElement>('button, input[type="submit"]'),
   );
 
-  // A submit control that is NOT an Authorize button (covers the code-entry form's
-  // primary submit even when its label is localized/absent).
+  // A submit control that is NOT an Authorize button (covers the primary submit
+  // even when its label is localized/absent).
   const submit = buttons.find(
     (b) => isSubmit(b) && !textIncludesAny(buttonText(b), AUTHORIZE_LABELS),
   );
   if (submit) return submit as HTMLButtonElement;
 
-  // Otherwise a button explicitly labelled "Continue" (and never "Authorize").
+  // Otherwise a control explicitly labelled "Continue" (and never "Authorize").
   const labelled = buttons.find(
     (b) =>
       textIncludesAny(buttonText(b), CONTINUE_LABELS) &&
@@ -134,12 +201,26 @@ export function findContinueButton(root: ParentNode): HTMLButtonElement | undefi
   return labelled ? (labelled as HTMLButtonElement) : undefined;
 }
 
-/** The clickable text of a button or submit input (value for inputs). */
-function buttonText(el: HTMLButtonElement | HTMLInputElement): string {
-  if (el.tagName.toUpperCase() === 'INPUT') {
-    return el.getAttribute('value') ?? '';
-  }
-  return el.textContent ?? '';
+/**
+ * The "Verify Session" interstitial's advance control: a submit labelled
+ * "Continue as <user>" — a single, benign account confirmation. Returns it ONLY
+ * when it is safe to auto-click:
+ *  - the label/aria/value contains "continue" and NEVER "authorize";
+ *  - there is NOT a multi-account picker (more than one such "Continue as …"
+ *    choice) — a real choice is left to the user.
+ * `undefined` otherwise.
+ */
+export function findInterstitialContinue(root: ParentNode): HTMLButtonElement | undefined {
+  const candidates = Array.from(
+    root.querySelectorAll<HTMLButtonElement | HTMLInputElement>('button, input[type="submit"]'),
+  ).filter(
+    (b) =>
+      textIncludesAny(buttonText(b), CONTINUE_LABELS) &&
+      !textIncludesAny(buttonText(b), AUTHORIZE_LABELS),
+  );
+  // A multi-account picker shows more than one "Continue as …" — don't choose.
+  if (candidates.length !== 1) return undefined;
+  return candidates[0] as HTMLButtonElement;
 }
 
 /**
@@ -154,62 +235,87 @@ function fillInput(input: HTMLInputElement, value: string): void {
   input.dispatchEvent(new Event('change', { bubbles: true }));
 }
 
+/** Fill split boxes with one de-hyphenated char each; single field with the whole code. */
+function fillCode(inputs: HTMLInputElement[], code: string): void {
+  if (inputs.length > 1) {
+    const chars = code.replace(/-/g, '').split('');
+    inputs.forEach((input, i) => {
+      const ch = chars[i];
+      if (ch !== undefined) fillInput(input, ch);
+    });
+  } else {
+    const only = inputs[0];
+    if (only) fillInput(only, code);
+  }
+}
+
+/** The outcome of a single autofill attempt (for tests + the observer/de-dupe). */
+export type AutofillResult =
+  | { action: 'filled'; clickedContinue: boolean; inputs: number }
+  | { action: 'advanced-interstitial' }
+  | { action: 'skipped'; reason: 'no-code' | 'no-input' | 'already-done' };
+
 /**
- * The single-attempt core: read the pending code and, if present/fresh and the
- * expected elements exist, fill + Continue. Returns a small result describing
- * what happened (useful for tests + de-dupe). Never throws — all failure modes
+ * The single-attempt core: fetch the pending code and, if present/fresh, either
+ * advance the "Verify Session" interstitial or fill the code boxes + Continue,
+ * depending on which page we are on. Returns a small result describing what
+ * happened (useful for tests + the observer). Never throws — all failure modes
  * degrade to a no-op outcome.
  *
- * @param doc      The device page document.
- * @param storage  Where the pending user_code is read from (injectable for tests).
- * @param now      Clock for the freshness check (injectable for tests).
+ * @param doc        The device page document.
+ * @param messenger  How the pending code is fetched from the SW (injectable).
  */
 export async function tryAutofillDeviceCode(
   doc: Document,
-  storage: PendingCodeStorage = defaultStorage(),
-  now: () => number = Date.now,
-): Promise<
-  | { action: 'filled'; clickedContinue: boolean }
-  | { action: 'skipped'; reason: 'no-code' | 'no-input' | 'already-done' }
-> {
+  messenger: DeviceCodeMessenger = defaultMessenger(),
+): Promise<AutofillResult> {
   try {
-    // De-dupe across the initial run + SPA/turbo/pjax re-fires within this doc.
+    // De-dupe a real fill across the initial run + SPA/turbo/pjax/observer fires
+    // within this doc. (A no-code/no-input skip never sets the flag.)
     const flag = doc.documentElement;
     if (flag && flag.getAttribute(DONE_ATTR) === '1') {
       return { action: 'skipped', reason: 'already-done' };
     }
 
-    const pending = await readPendingUserCode(storage, now);
-    if (!pending) return { action: 'skipped', reason: 'no-code' };
+    const code = await fetchPendingCode(messenger);
+    if (!code) {
+      console.debug(`${LOG} no pending code — skipping`);
+      return { action: 'skipped', reason: 'no-code' };
+    }
 
     const inputs = findCodeInputs(doc);
-    if (inputs.length === 0) return { action: 'skipped', reason: 'no-input' };
-
-    // A split multi-field variant gets one character per box; the common single
-    // field gets the whole code.
-    if (inputs.length > 1) {
-      const chars = pending.code.replace(/-/g, '').split('');
-      inputs.forEach((input, i) => {
-        const ch = chars[i];
-        if (ch !== undefined) fillInput(input, ch);
-      });
-    } else {
-      const only = inputs[0];
-      if (only) fillInput(only, pending.code);
+    if (inputs.length === 0) {
+      // No code boxes: maybe we are on the "Verify Session" interstitial. If a
+      // single "Continue as <user>" submit is present, advance to the code page.
+      // Gated on the pending code above so a manual visit is never auto-advanced.
+      const interstitial = findInterstitialContinue(doc);
+      if (interstitial) {
+        console.info(`${LOG} on interstitial — advancing via "Continue as …"`);
+        interstitial.click();
+        return { action: 'advanced-interstitial' };
+      }
+      console.debug(`${LOG} no code inputs and no interstitial Continue yet — waiting`);
+      return { action: 'skipped', reason: 'no-input' };
     }
+
+    console.info(`${LOG} found ${inputs.length} code input(s) — filling`);
+    fillCode(inputs, code);
 
     // Mark done BEFORE clicking: clicking Continue navigates/reloads, and even if
     // it does not we must never re-fill on a subsequent observer fire.
     flag?.setAttribute(DONE_ATTR, '1');
+    console.debug(`${LOG} filled ${inputs.length} input(s)`);
 
-    // Advance the form — but NEVER click Authorize. If only an Authorize button
-    // is present we stop here and leave the conscious grant to the user.
+    // Advance the form — but NEVER click Authorize. If only an Authorize button is
+    // present we stop here and leave the conscious grant to the user.
     const button = findContinueButton(doc);
     if (button) {
       button.click();
-      return { action: 'filled', clickedContinue: true };
+      console.info(`${LOG} clicked Continue`);
+      return { action: 'filled', clickedContinue: true, inputs: inputs.length };
     }
-    return { action: 'filled', clickedContinue: false };
+    console.debug(`${LOG} no Continue button (some layouts auto-submit on last char)`);
+    return { action: 'filled', clickedContinue: false, inputs: inputs.length };
   } catch {
     // Graceful degradation: the options page still shows the code for manual
     // entry. Never surface an error from a best-effort convenience.
@@ -218,17 +324,41 @@ export async function tryAutofillDeviceCode(
 }
 
 /**
- * Install the autofill lifecycle: attempt now, and re-attempt on GitHub's
- * SPA/`turbo:load`/`pjax` navigations within the device page. De-duping (the
- * `DONE_ATTR` flag) guarantees a single fill even though several triggers may
- * fire. Returns a disposer that removes the listeners (used by tests).
+ * Install the autofill lifecycle: attempt now, re-attempt on GitHub's
+ * SPA/`turbo:load`/`pjax` navigations, and — crucially — arm a `MutationObserver`
+ * on `document` that re-attempts when nodes are added (the code boxes and the
+ * interstitial's Continue can render after `document_idle`). The observer is
+ * bounded by {@link OBSERVE_TIMEOUT_MS} and disconnected once we have filled the
+ * code (or advanced the interstitial and the doc navigates away). De-duping (the
+ * `DONE_ATTR` flag) guarantees a single fill even though several triggers fire.
+ * Returns a disposer that removes the listeners + observer (used by tests).
  */
 export function installDeviceAutofill(
   ctx: { window: Window; document: Document } = { window, document },
-  storage: PendingCodeStorage = defaultStorage(),
+  messenger: DeviceCodeMessenger = defaultMessenger(),
 ): () => void {
+  let observer: MutationObserver | undefined;
+  // `ctx.window` is the DOM Window, whose setTimeout returns a number (not a
+  // Node Timeout), so type the handle as number.
+  let timeoutId: number | undefined;
+  let disposed = false;
+
+  const teardownObserver = (): void => {
+    if (observer) {
+      observer.disconnect();
+      observer = undefined;
+    }
+    if (timeoutId !== undefined) {
+      ctx.window.clearTimeout(timeoutId);
+      timeoutId = undefined;
+    }
+  };
+
   const attempt = (): void => {
-    void tryAutofillDeviceCode(ctx.document, storage);
+    void tryAutofillDeviceCode(ctx.document, messenger).then((result) => {
+      // Once the code is filled we are done on this document — stop observing.
+      if (result.action === 'filled') teardownObserver();
+    });
   };
 
   // GitHub navigations that can swap the device page in place.
@@ -237,10 +367,39 @@ export function installDeviceAutofill(
   ctx.window.addEventListener('pjax:end', attempt);
   ctx.window.addEventListener('popstate', attempt);
 
-  // Initial attempt (document_idle — the form is present).
-  attempt();
+  // Arm the observer only when there IS a pending code AND the expected elements
+  // are not yet present — so a manual visit (no pending code) never observes, and
+  // a page that is already fillable does not spin up an observer needlessly.
+  const armObserver = (): void => {
+    if (disposed || observer || typeof MutationObserver === 'undefined') return;
+    const ObserverCtor =
+      (ctx.window as unknown as { MutationObserver?: typeof MutationObserver }).MutationObserver ??
+      MutationObserver;
+    observer = new ObserverCtor(() => attempt());
+    observer.observe(ctx.document, { childList: true, subtree: true });
+    console.debug(`${LOG} observer armed (waiting for inputs/interstitial)`);
+    timeoutId = ctx.window.setTimeout(() => {
+      console.debug(`${LOG} observer timeout — giving up`);
+      teardownObserver();
+    }, OBSERVE_TIMEOUT_MS);
+  };
+
+  // Initial attempt (document_idle). If it could not act yet but there is a
+  // pending code, arm the observer to catch a late render.
+  void tryAutofillDeviceCode(ctx.document, messenger).then((result) => {
+    if (result.action === 'filled') {
+      teardownObserver();
+      return;
+    }
+    if (result.action === 'skipped' && result.reason === 'no-code') return; // manual visit
+    // 'no-input' (boxes/interstitial not there yet) or 'advanced-interstitial'
+    // (the code page is loading) — watch for the elements to appear.
+    armObserver();
+  });
 
   return () => {
+    disposed = true;
+    teardownObserver();
     ctx.window.removeEventListener('turbo:load', attempt);
     ctx.window.removeEventListener('turbo:render', attempt);
     ctx.window.removeEventListener('pjax:end', attempt);

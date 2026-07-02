@@ -39,6 +39,7 @@ import {
 } from './github/device-flow.js';
 import {
   clearPendingUserCode,
+  readPendingUserCode,
   setPendingUserCode,
   type PendingCodeStorage,
 } from './github/pending-code.js';
@@ -51,6 +52,7 @@ import {
   type GetAuthStateResponse,
   type GetDeviceFlowStatusResponse,
   type GetManifestResponse,
+  type GetPendingDeviceCodeResponse,
   type GetReviewStateResponse,
   type OptionsToSwRequest,
   type PrCoordinates,
@@ -419,6 +421,7 @@ export async function handleRequest(
   | GetReviewStateResponse
   | SaveReviewStateResponse
   | SubmitReviewResponse
+  | GetPendingDeviceCodeResponse
 > {
   try {
     switch (request.type) {
@@ -460,6 +463,17 @@ export async function handleRequest(
         // UNEXPECTED throw still lands in the catch below as { ok:false }.
         const result = await submitReviewForRequest(request, deps);
         return { ok: true, result };
+      }
+      case 'pr-narrative-reader/get-pending-device-code': {
+        // The content script cannot read the trusted-only chrome.storage.local
+        // (the token store pins it to TRUSTED_CONTEXTS), so the SW — a trusted
+        // context — reads the pending display user_code and hands ONLY that short
+        // code back. The secret device_code never leaves the SW. `null` when
+        // absent or stale (TTL enforced by readPendingUserCode).
+        const pending = await readPendingUserCode(
+          resolveDeviceFlowDeps(deps).pendingCodeStorage,
+        );
+        return { code: pending?.code ?? null };
       }
     }
   } catch (err) {

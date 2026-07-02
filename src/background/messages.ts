@@ -20,6 +20,15 @@ export const GET_MANIFEST = 'pr-narrative-reader/get-manifest' as const;
 export const GET_REVIEW_STATE = 'pr-narrative-reader/get-review-state' as const;
 export const SAVE_REVIEW_STATE = 'pr-narrative-reader/save-review-state' as const;
 export const SUBMIT_REVIEW = 'pr-narrative-reader/submit-review' as const;
+/**
+ * Content→SW: the `device-autofill` content script asks the service worker for
+ * the pending display `user_code` (zero-typing connect). The SW is a trusted
+ * context and CAN read `chrome.storage.local` (which is pinned trusted-only by
+ * the token store — see `auth.ts`), whereas the content script cannot; so the SW
+ * brokers the code. ONLY the short display code (e.g. `WDJB-MJHT`) is ever
+ * returned — never the secret `device_code`.
+ */
+export const GET_PENDING_DEVICE_CODE = 'pr-narrative-reader/get-pending-device-code' as const;
 
 /**
  * Discriminators for the options→SW channel (GitHub Device Flow sign-in).
@@ -91,12 +100,23 @@ export interface SubmitReviewRequest {
   body?: string;
 }
 
+/**
+ * Ask the SW for the pending display `user_code` to auto-fill on
+ * `github.com/login/device`. Carries no payload beyond the discriminator +
+ * target; the SW reads the pending code from its trusted `chrome.storage.local`.
+ */
+export interface GetPendingDeviceCodeRequest {
+  type: typeof GET_PENDING_DEVICE_CODE;
+  target: 'sw';
+}
+
 /** The union of every content→SW request. */
 export type ContentToSwRequest =
   | GetManifestRequest
   | GetReviewStateRequest
   | SaveReviewStateRequest
-  | SubmitReviewRequest;
+  | SubmitReviewRequest
+  | GetPendingDeviceCodeRequest;
 
 /** Minimal persisted review state (content-hash-keyed detail is U8). */
 export interface ReviewState {
@@ -134,6 +154,14 @@ export type SubmitReviewResponse =
   | { ok: true; result: SubmitVerdictReviewResult }
   | { ok: false; error: string };
 
+/**
+ * The SW's response to {@link GetPendingDeviceCodeRequest}: the short display
+ * `user_code` when one is pending and fresh, else `null` (absent/stale). This is
+ * the ONLY device-flow value the content script ever receives — the secret
+ * `device_code` never appears here and stays in the SW.
+ */
+export type GetPendingDeviceCodeResponse = { code: string | null };
+
 /** Type guard: a well-formed content→SW request of any kind. */
 export function isContentToSwRequest(value: unknown): value is ContentToSwRequest {
   if (typeof value !== 'object' || value === null) return false;
@@ -143,8 +171,16 @@ export function isContentToSwRequest(value: unknown): value is ContentToSwReques
     v['type'] === GET_MANIFEST ||
     v['type'] === GET_REVIEW_STATE ||
     v['type'] === SAVE_REVIEW_STATE ||
-    v['type'] === SUBMIT_REVIEW
+    v['type'] === SUBMIT_REVIEW ||
+    v['type'] === GET_PENDING_DEVICE_CODE
   );
+}
+
+/** Narrowing guard for a get-pending-device-code request specifically. */
+export function isGetPendingDeviceCodeRequest(
+  value: unknown,
+): value is GetPendingDeviceCodeRequest {
+  return isContentToSwRequest(value) && value.type === GET_PENDING_DEVICE_CODE;
 }
 
 /** Narrowing guard for a get-manifest request specifically. */

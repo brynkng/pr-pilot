@@ -1,26 +1,36 @@
 /**
- * Zero-typing connect tests (plan §Build.2 + §Tests):
- *  - given a fresh pending code + a device-page DOM (code input + Continue
- *    button), the script fills the input, dispatches input/change, and clicks
- *    Continue — and NEVER clicks an Authorize button;
- *  - with no pending code → no-op (no fill, no click);
- *  - with a missing input / missing button → no-op, no throw;
- *  - with a stale (>15 min) code → no-op;
- *  - the SPA/turbo/pjax de-dupe: only one fill across repeated attempts;
+ * Zero-typing connect tests:
+ *  - the pending code is fetched from the SERVICE WORKER (mocked message), NOT
+ *    from storage (Bug 1: storage.local is trusted-only once a token is stored);
+ *  - given a fresh pending code + today's code page (8 split `user-code-0..7`
+ *    boxes), the script fills one de-hyphenated char per box, dispatches
+ *    input/change on each, and clicks Continue — and NEVER clicks Authorize;
+ *  - the older single `user_code` field still fills as a fallback;
+ *  - the "Verify Session" interstitial (a lone "Continue as <user>" submit, no
+ *    code inputs) is auto-advanced when a pending code exists — and NOT advanced
+ *    with no pending code, nor when a multi-account picker is shown;
+ *  - no pending code / missing input / missing button → no-op, no throw;
+ *  - the MutationObserver path: code boxes added AFTER the initial attempt still
+ *    get filled;
+ *  - de-dupe: only one fill across repeated attempts;
  *  - the SW `pending-code` set/clear/read helpers (incl. TTL + malformed guards).
  *
  * Uses a small, dependency-free device-page DOM stub (only the surface
- * device-autofill.ts touches) + the FakeStorageArea from the background helpers.
- * The real webextension-polyfill throws at import unless chrome.runtime.id is set,
- * so it is mocked with the shared lazy delegate.
+ * device-autofill.ts touches) + a fake MutationObserver. The pending code is
+ * supplied via a fake {@link DeviceCodeMessenger}. The real webextension-polyfill
+ * throws at import unless chrome.runtime.id is set, so it is mocked with the
+ * shared lazy delegate (still needed by the SW-side helpers imported here).
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 vi.mock('webextension-polyfill', () => import('../_polyfill-mock.js'));
 import {
   findCodeInputs,
   findContinueButton,
+  findInterstitialContinue,
+  findSplitCodeInputs,
   installDeviceAutofill,
   tryAutofillDeviceCode,
+  type DeviceCodeMessenger,
 } from '../../src/content/device-autofill.js';
 import {
   PENDING_USER_CODE_KEY,
@@ -31,14 +41,18 @@ import {
   type PendingCodeStorage,
   type PendingUserCode,
 } from '../../src/background/github/pending-code.js';
-import { FakeStorageArea, installChromeStorage, uninstallChrome } from '../background/github/helpers.js';
+import { GET_PENDING_DEVICE_CODE } from '../../src/background/messages.js';
+import { FakeStorageArea, uninstallChrome } from '../background/github/helpers.js';
 
 afterEach(() => uninstallChrome());
 
 // ---------------------------------------------------------------------------
 // A tiny device-page DOM stub — ONLY what device-autofill.ts touches:
-// querySelector/querySelectorAll with the specific selectors it uses, getAttribute,
-// input.value, dispatchEvent (input/change), button.click(), textContent, tagName.
+// querySelector/querySelectorAll with the specific selectors it uses (incl.
+// `input[id^="user-code-"]` / `input[name^="user-code-"]` and the button group),
+// getAttribute, input.value, dispatchEvent (input/change), button.click(),
+// textContent, tagName. A parent link lets a fake MutationObserver walk added
+// subtrees back up to the observed document.
 // ---------------------------------------------------------------------------
 
 interface FakeEventTarget {
@@ -58,6 +72,7 @@ class FakeNode implements FakeEventTarget {
   readonly tagName: string;
   readonly attrs = new Map<string, string>();
   readonly children: FakeNode[] = [];
+  parent: FakeNode | undefined;
   value = '';
   textContent = '';
   /** Events dispatched to this node, in order (for assertions). */
@@ -76,6 +91,7 @@ class FakeNode implements FakeEventTarget {
     this.attrs.set(name, value);
   }
   append(...nodes: FakeNode[]): void {
+    for (const n of nodes) n.parent = this;
     this.children.push(...nodes);
   }
   dispatchEvent(event: FakeEvent): boolean {
@@ -102,8 +118,13 @@ class FakeNode implements FakeEventTarget {
     if (selector === 'input[type="submit"]') {
       return tag === 'input' && this.getAttribute('type') === 'submit';
     }
-    const nameMatch = /^input\[name="([^"]+)"\]$/.exec(selector);
-    if (nameMatch) return tag === 'input' && this.getAttribute('name') === nameMatch[1];
+    const idPrefix = /^input\[id\^="([^"]+)"\]$/.exec(selector);
+    if (idPrefix) return tag === 'input' && (this.getAttribute('id') ?? '').startsWith(idPrefix[1] as string);
+    const namePrefix = /^input\[name\^="([^"]+)"\]$/.exec(selector);
+    if (namePrefix)
+      return tag === 'input' && (this.getAttribute('name') ?? '').startsWith(namePrefix[1] as string);
+    const nameEq = /^input\[name="([^"]+)"\]$/.exec(selector);
+    if (nameEq) return tag === 'input' && this.getAttribute('name') === nameEq[1];
     return false;
   }
 
@@ -115,11 +136,11 @@ class FakeNode implements FakeEventTarget {
   }
 
   querySelectorAll<T = FakeNode>(selector: string): T[] {
-    // Support the comma group `button, input[type="submit"]`.
+    // Support comma groups like `input[id^="user-code-"], input[name^="user-code-"]`.
     const parts = selector.split(',').map((s) => s.trim());
     const out: FakeNode[] = [];
     for (const node of this.descendants()) {
-      if (parts.some((p) => node.matches(p))) out.push(node);
+      if (parts.some((p) => node.matches(p)) && !out.includes(node)) out.push(node);
     }
     return out as unknown as T[];
   }
@@ -128,22 +149,49 @@ class FakeNode implements FakeEventTarget {
 /** A device-page document stub: querySelector(All) over a subtree + documentElement. */
 class FakeDeviceDocument {
   readonly documentElement: FakeNode;
-  readonly #root: FakeNode;
+  readonly root: FakeNode;
   constructor(root: FakeNode) {
-    this.#root = root;
+    this.root = root;
     this.documentElement = new FakeNode('html');
+    this.documentElement.append(root);
   }
   querySelector<T = FakeNode>(selector: string): T | null {
-    return this.#root.querySelector<T>(selector);
+    return this.root.querySelector<T>(selector);
   }
   querySelectorAll<T = FakeNode>(selector: string): T[] {
-    return this.#root.querySelectorAll<T>(selector);
+    return this.root.querySelectorAll<T>(selector);
   }
 }
 
-/** A window stub with a synchronous event registry (mirrors _dom's FakeWindow). */
+/**
+ * A fake MutationObserver: `observe` registers the callback; adding nodes via the
+ * document's `mutate(...)` helper fires all live observers with a trivial record.
+ * A shared registry (per-window) lets a test trigger mutations without holding the
+ * observer instances.
+ */
+class FakeMutationObserver {
+  static readonly live = new Set<FakeMutationObserver>();
+  disconnected = false;
+  constructor(readonly callback: () => void) {}
+  observe(): void {
+    FakeMutationObserver.live.add(this);
+  }
+  disconnect(): void {
+    this.disconnected = true;
+    FakeMutationObserver.live.delete(this);
+  }
+  static fire(): void {
+    for (const o of [...FakeMutationObserver.live]) o.callback();
+  }
+}
+
+/** A window stub: synchronous event registry + timer + MutationObserver hooks. */
 class FakeDeviceWindow {
   readonly #listeners = new Map<string, Set<() => void>>();
+  readonly MutationObserver = FakeMutationObserver as unknown as typeof MutationObserver;
+  #timers = new Map<number, () => void>();
+  #nextTimer = 1;
+
   addEventListener(type: string, handler: () => void): void {
     if (!this.#listeners.has(type)) this.#listeners.set(type, new Set());
     this.#listeners.get(type)?.add(handler);
@@ -157,27 +205,71 @@ class FakeDeviceWindow {
   listenerCount(type: string): number {
     return this.#listeners.get(type)?.size ?? 0;
   }
+  setTimeout(fn: () => void): number {
+    const id = this.#nextTimer++;
+    this.#timers.set(id, fn);
+    return id;
+  }
+  clearTimeout(id: number): void {
+    this.#timers.delete(id);
+  }
+  /** Fire a pending timer by id (drives the observer-timeout path deterministically). */
+  runTimer(id: number): void {
+    const fn = this.#timers.get(id);
+    this.#timers.delete(id);
+    fn?.();
+  }
+  pendingTimerCount(): number {
+    return this.#timers.size;
+  }
 }
 
-// The content script constructs `new Event(...)`; provide a global for Node.
+// The content script constructs `new Event(...)` and consults MutationObserver;
+// provide globals for Node.
 (globalThis as unknown as { Event: typeof FakeEvent }).Event = FakeEvent;
+(globalThis as unknown as { MutationObserver: unknown }).MutationObserver = FakeMutationObserver;
 
-/** Build a device page: a form with `input[name="user_code"]` + a Continue submit. */
-function devicePage(
-  opts: { input?: boolean; button?: 'continue' | 'authorize' | 'none'; splitInputs?: number } = {},
+/** A fake SW messenger that replies with the given pending code (or null). */
+function messengerFor(code: string | null): DeviceCodeMessenger & { calls: number } {
+  const state = { calls: 0 };
+  const messenger = {
+    get calls() {
+      return state.calls;
+    },
+    async sendMessage(message: { type: typeof GET_PENDING_DEVICE_CODE; target: 'sw' }) {
+      state.calls += 1;
+      expect(message.type).toBe(GET_PENDING_DEVICE_CODE);
+      expect(message.target).toBe('sw');
+      return { code };
+    },
+  };
+  return messenger as unknown as DeviceCodeMessenger & { calls: number };
+}
+
+/** Build the code page: N split `user-code-i` inputs + a Continue/Authorize submit. */
+function codePage(
+  opts: { splitInputs?: number; single?: boolean; button?: 'continue' | 'authorize' | 'none' } = {},
 ): FakeNode {
   const form = new FakeNode('form');
-  if (opts.splitInputs && opts.splitInputs > 0) {
-    for (let i = 0; i < opts.splitInputs; i += 1) {
-      form.append(new FakeNode('input', { type: 'text', name: `digit-${i}` }));
-    }
-  } else if (opts.input !== false) {
+  const n = opts.splitInputs ?? (opts.single ? 0 : 8);
+  if (opts.single) {
     form.append(new FakeNode('input', { name: 'user_code', type: 'text' }));
+  } else {
+    for (let i = 0; i < n; i += 1) {
+      form.append(
+        new FakeNode('input', {
+          id: `user-code-${i}`,
+          name: `user-code-${i}`,
+          type: 'text',
+          maxlength: '1',
+          'aria-label': `User code ${i + 1}`,
+        }),
+      );
+    }
   }
   const kind = opts.button ?? 'continue';
   if (kind === 'continue') {
-    const b = new FakeNode('button', { type: 'submit' });
-    b.textContent = 'Continue';
+    const b = new FakeNode('input', { type: 'submit', value: 'Continue' });
     form.append(b);
   } else if (kind === 'authorize') {
     const b = new FakeNode('button', { type: 'submit' });
@@ -189,15 +281,26 @@ function devicePage(
   return rootNode;
 }
 
-/** Seed a fresh pending code into the storage area and return it wired for use. */
-async function seedCode(area: FakeStorageArea, code = 'WDJB-MJHT'): Promise<PendingCodeStorage> {
-  const storage = area as unknown as PendingCodeStorage;
-  await setPendingUserCode(code, storage);
-  return storage;
+/** Build the "Verify Session" interstitial: N "Continue as <user>" submits, no inputs. */
+function interstitialPage(opts: { accounts?: number } = {}): FakeNode {
+  const form = new FakeNode('form');
+  const accounts = opts.accounts ?? 1;
+  for (let i = 0; i < accounts; i += 1) {
+    form.append(
+      new FakeNode('input', {
+        type: 'submit',
+        value: 'Continue',
+        'aria-label': `Continue as user${i}`,
+      }),
+    );
+  }
+  const rootNode = new FakeNode('div');
+  rootNode.append(form);
+  return rootNode;
 }
 
 // ---------------------------------------------------------------------------
-// pending-code helpers (SW side)
+// pending-code helpers (SW side) — unchanged behaviour, still validated here.
 // ---------------------------------------------------------------------------
 
 describe('pending-code helpers', () => {
@@ -217,10 +320,8 @@ describe('pending-code helpers', () => {
     const area = new FakeStorageArea();
     const storage = area as unknown as PendingCodeStorage;
     await setPendingUserCode('STALECODE', storage, () => 0);
-    // Just past the TTL.
     const later = PENDING_USER_CODE_TTL_MS + 1;
     expect(await readPendingUserCode(storage, () => later)).toBeUndefined();
-    // The raw record is still present (freshness is a read-time concern).
     const raw = await storage.get(PENDING_USER_CODE_KEY);
     expect(raw[PENDING_USER_CODE_KEY]).toBeTruthy();
   });
@@ -228,13 +329,13 @@ describe('pending-code helpers', () => {
   it('returns undefined for missing / malformed records', async () => {
     const area = new FakeStorageArea();
     const storage = area as unknown as PendingCodeStorage;
-    expect(await readPendingUserCode(storage)).toBeUndefined(); // nothing stored
+    expect(await readPendingUserCode(storage)).toBeUndefined();
 
     await storage.set({ [PENDING_USER_CODE_KEY]: { code: '', createdAt: Date.now() } });
-    expect(await readPendingUserCode(storage)).toBeUndefined(); // empty code
+    expect(await readPendingUserCode(storage)).toBeUndefined();
 
     await storage.set({ [PENDING_USER_CODE_KEY]: { code: 'X', createdAt: 'nope' } });
-    expect(await readPendingUserCode(storage)).toBeUndefined(); // bad createdAt
+    expect(await readPendingUserCode(storage)).toBeUndefined();
 
     await storage.set({ [PENDING_USER_CODE_KEY]: 'not-an-object' });
     expect(await readPendingUserCode(storage)).toBeUndefined();
@@ -245,176 +346,229 @@ describe('pending-code helpers', () => {
 // selectors
 // ---------------------------------------------------------------------------
 
-describe('findCodeInputs / findContinueButton', () => {
-  it('finds the single user_code input and the Continue submit', () => {
-    const root = devicePage();
+describe('findCodeInputs / findSplitCodeInputs / findContinueButton', () => {
+  it('finds and index-sorts the 8 split user-code boxes', () => {
+    const root = codePage({ splitInputs: 8 });
+    const split = findSplitCodeInputs(root as unknown as ParentNode);
+    expect(split).toHaveLength(8);
+    expect(split.map((i) => (i as unknown as FakeNode).getAttribute('id'))).toEqual([
+      'user-code-0',
+      'user-code-1',
+      'user-code-2',
+      'user-code-3',
+      'user-code-4',
+      'user-code-5',
+      'user-code-6',
+      'user-code-7',
+    ]);
+    // findCodeInputs prefers the split boxes.
+    expect(findCodeInputs(root as unknown as ParentNode)).toHaveLength(8);
+  });
+
+  it('sorts split boxes by trailing index even when the DOM order is shuffled', () => {
+    const form = new FakeNode('form');
+    for (const i of [2, 0, 1]) {
+      form.append(new FakeNode('input', { id: `user-code-${i}`, type: 'text' }));
+    }
+    const root = new FakeNode('div');
+    root.append(form);
+    const sorted = findSplitCodeInputs(root as unknown as ParentNode).map((n) =>
+      (n as unknown as FakeNode).getAttribute('id'),
+    );
+    expect(sorted).toEqual(['user-code-0', 'user-code-1', 'user-code-2']);
+  });
+
+  it('falls back to the single user_code field when no split boxes exist', () => {
+    const root = codePage({ single: true });
     const inputs = findCodeInputs(root as unknown as ParentNode);
     expect(inputs).toHaveLength(1);
     expect((inputs[0] as unknown as FakeNode).getAttribute('name')).toBe('user_code');
-
-    const button = findContinueButton(root as unknown as ParentNode);
-    expect(button).toBeTruthy();
-    expect((button as unknown as FakeNode).textContent).toBe('Continue');
   });
 
-  it('NEVER returns an Authorize button from findContinueButton', () => {
-    const root = devicePage({ button: 'authorize' });
-    // The only button present is "Authorize application" (a submit) — must be refused.
-    expect(findContinueButton(root as unknown as ParentNode)).toBeUndefined();
+  it('finds the Continue submit and NEVER returns an Authorize button', () => {
+    const cont = findContinueButton(codePage() as unknown as ParentNode);
+    expect(cont).toBeTruthy();
+    expect((cont as unknown as FakeNode).getAttribute('value')).toBe('Continue');
+
+    const authorizeOnly = findContinueButton(
+      codePage({ splitInputs: 0, button: 'authorize' }) as unknown as ParentNode,
+    );
+    expect(authorizeOnly).toBeUndefined();
   });
 
-  it('finds the split multi-field variant', () => {
-    const root = devicePage({ splitInputs: 8 });
-    const inputs = findCodeInputs(root as unknown as ParentNode);
-    expect(inputs).toHaveLength(8);
+  it('findInterstitialContinue returns the lone "Continue as X" but not a multi-account picker', () => {
+    expect(findInterstitialContinue(interstitialPage() as unknown as ParentNode)).toBeTruthy();
+    // Two accounts → a real choice; do nothing.
+    expect(
+      findInterstitialContinue(interstitialPage({ accounts: 2 }) as unknown as ParentNode),
+    ).toBeUndefined();
   });
 });
 
 // ---------------------------------------------------------------------------
-// tryAutofillDeviceCode
+// tryAutofillDeviceCode — code page
 // ---------------------------------------------------------------------------
 
-describe('tryAutofillDeviceCode', () => {
-  it('fills the code, dispatches input+change, and clicks Continue (not Authorize)', async () => {
-    const area = new FakeStorageArea();
-    const storage = await seedCode(area);
-    const root = devicePage();
+describe('tryAutofillDeviceCode — code page', () => {
+  it('fills the 8 split boxes one char each (dashes stripped), dispatches input+change, clicks Continue', async () => {
+    const root = codePage({ splitInputs: 8 });
     const doc = new FakeDeviceDocument(root);
 
-    const result = await tryAutofillDeviceCode(doc as unknown as Document, storage);
+    const result = await tryAutofillDeviceCode(doc as unknown as Document, messengerFor('WDJB-MJHT'));
 
-    expect(result).toEqual({ action: 'filled', clickedContinue: true });
-    const input = root.querySelector('input[name="user_code"]') as FakeNode;
-    expect(input.value).toBe('WDJB-MJHT');
-    expect(input.dispatched).toEqual(['input', 'change']);
-    const button = root.querySelector('button') as FakeNode;
-    expect(button.clicks).toBe(1);
+    expect(result).toEqual({ action: 'filled', clickedContinue: true, inputs: 8 });
+    const inputs = root.querySelectorAll('input[id^="user-code-"]') as FakeNode[];
+    expect(inputs.map((i) => i.value).join('')).toBe('WDJBMJHT');
+    // Every box got a bubbling input + change.
+    for (const i of inputs) expect(i.dispatched).toEqual(['input', 'change']);
+    const submit = doc.querySelector('input[type="submit"]') as FakeNode;
+    expect(submit.clicks).toBe(1);
+  });
+
+  it('fills the single user_code field as a fallback (older layout)', async () => {
+    const root = codePage({ single: true });
+    const doc = new FakeDeviceDocument(root);
+
+    const result = await tryAutofillDeviceCode(doc as unknown as Document, messengerFor('WDJB-MJHT'));
+
+    expect(result.action).toBe('filled');
+    expect((root.querySelector('input[name="user_code"]') as FakeNode).value).toBe('WDJB-MJHT');
   });
 
   it('never clicks an Authorize button — fills but reports clickedContinue:false', async () => {
-    const area = new FakeStorageArea();
-    const storage = await seedCode(area);
-    const root = devicePage({ button: 'authorize' });
+    const root = codePage({ splitInputs: 8, button: 'authorize' });
     const doc = new FakeDeviceDocument(root);
 
-    const result = await tryAutofillDeviceCode(doc as unknown as Document, storage);
+    const result = await tryAutofillDeviceCode(doc as unknown as Document, messengerFor('WDJB-MJHT'));
 
-    expect(result).toEqual({ action: 'filled', clickedContinue: false });
-    // The code was still filled (so the user only clicks Authorize)…
-    expect((root.querySelector('input[name="user_code"]') as FakeNode).value).toBe('WDJB-MJHT');
-    // …but the Authorize button was NOT clicked.
-    const authorize = root.querySelector('button') as FakeNode;
+    expect(result).toEqual({ action: 'filled', clickedContinue: false, inputs: 8 });
+    const inputs = root.querySelectorAll('input[id^="user-code-"]') as FakeNode[];
+    expect(inputs.map((i) => i.value).join('')).toBe('WDJBMJHT');
+    const authorize = doc.querySelector('button') as FakeNode;
     expect(authorize.clicks).toBe(0);
   });
 
-  it('is a no-op when there is no pending code (no fill, no click)', async () => {
-    const area = new FakeStorageArea(); // nothing seeded
-    const storage = area as unknown as PendingCodeStorage;
-    const root = devicePage();
+  it('is a no-op when the SW reports no pending code (no fill, no click)', async () => {
+    const root = codePage({ splitInputs: 8 });
     const doc = new FakeDeviceDocument(root);
 
-    const result = await tryAutofillDeviceCode(doc as unknown as Document, storage);
+    const result = await tryAutofillDeviceCode(doc as unknown as Document, messengerFor(null));
 
     expect(result).toEqual({ action: 'skipped', reason: 'no-code' });
-    expect((root.querySelector('input[name="user_code"]') as FakeNode).value).toBe('');
-    expect((root.querySelector('button') as FakeNode).clicks).toBe(0);
+    const inputs = root.querySelectorAll('input[id^="user-code-"]') as FakeNode[];
+    expect(inputs.every((i) => i.value === '')).toBe(true);
+    expect((doc.querySelector('input[type="submit"]') as FakeNode).clicks).toBe(0);
   });
 
-  it('is a no-op (no throw) when the code input is missing', async () => {
-    const area = new FakeStorageArea();
-    const storage = await seedCode(area);
-    const root = devicePage({ input: false, button: 'continue' });
+  it('is a no-op (no throw) with a pending code but no inputs and no interstitial Continue', async () => {
+    const root = new FakeNode('div'); // empty page
     const doc = new FakeDeviceDocument(root);
 
-    const result = await tryAutofillDeviceCode(doc as unknown as Document, storage);
+    const result = await tryAutofillDeviceCode(doc as unknown as Document, messengerFor('WDJB-MJHT'));
     expect(result).toEqual({ action: 'skipped', reason: 'no-input' });
-    // The Continue button must NOT be clicked when we could not fill a code.
-    expect((root.querySelector('button') as FakeNode).clicks).toBe(0);
   });
 
   it('fills but does not throw when the Continue button is missing', async () => {
-    const area = new FakeStorageArea();
-    const storage = await seedCode(area);
-    const root = devicePage({ button: 'none' });
+    const root = codePage({ splitInputs: 8, button: 'none' });
     const doc = new FakeDeviceDocument(root);
 
-    const result = await tryAutofillDeviceCode(doc as unknown as Document, storage);
-    expect(result).toEqual({ action: 'filled', clickedContinue: false });
-    expect((root.querySelector('input[name="user_code"]') as FakeNode).value).toBe('WDJB-MJHT');
+    const result = await tryAutofillDeviceCode(doc as unknown as Document, messengerFor('WDJB-MJHT'));
+    expect(result).toEqual({ action: 'filled', clickedContinue: false, inputs: 8 });
   });
 
-  it('is a no-op for a stale (>15 min) pending code', async () => {
-    const area = new FakeStorageArea();
-    const storage = area as unknown as PendingCodeStorage;
-    await setPendingUserCode('OLDCODE0', storage, () => 0);
-    const root = devicePage();
+  it('de-dupes a real fill: a second attempt on the same document does nothing', async () => {
+    const root = codePage({ splitInputs: 8 });
     const doc = new FakeDeviceDocument(root);
+    const messenger = messengerFor('WDJB-MJHT');
 
-    const result = await tryAutofillDeviceCode(
-      doc as unknown as Document,
-      storage,
-      () => PENDING_USER_CODE_TTL_MS + 1,
-    );
-    expect(result).toEqual({ action: 'skipped', reason: 'no-code' });
-    expect((root.querySelector('input[name="user_code"]') as FakeNode).value).toBe('');
-  });
+    await tryAutofillDeviceCode(doc as unknown as Document, messenger);
+    const submit = doc.querySelector('input[type="submit"]') as FakeNode;
+    expect(submit.clicks).toBe(1);
 
-  it('fills the split multi-field variant one character per box (dashes stripped)', async () => {
-    const area = new FakeStorageArea();
-    const storage = await seedCode(area, 'WDJB-MJHT'); // 8 chars sans dash
-    const root = devicePage({ splitInputs: 8 });
-    const doc = new FakeDeviceDocument(root);
-
-    const result = await tryAutofillDeviceCode(doc as unknown as Document, storage);
-    expect(result.action).toBe('filled');
-    const inputs = root.querySelectorAll('input') as FakeNode[];
-    expect(inputs.map((i) => i.value).join('')).toBe('WDJBMJHT');
-  });
-
-  it('de-dupes: a second attempt on the same document does nothing', async () => {
-    const area = new FakeStorageArea();
-    const storage = await seedCode(area);
-    const root = devicePage();
-    const doc = new FakeDeviceDocument(root);
-
-    await tryAutofillDeviceCode(doc as unknown as Document, storage);
-    const button = root.querySelector('button') as FakeNode;
-    expect(button.clicks).toBe(1);
-
-    // Second attempt (e.g. a turbo:load re-fire) is short-circuited by the flag.
-    const second = await tryAutofillDeviceCode(doc as unknown as Document, storage);
+    const second = await tryAutofillDeviceCode(doc as unknown as Document, messenger);
     expect(second).toEqual({ action: 'skipped', reason: 'already-done' });
-    expect(button.clicks).toBe(1); // not clicked again
+    expect(submit.clicks).toBe(1);
+  });
+
+  it('does NOT set the done-flag on a no-input skip (a later attempt still fills)', async () => {
+    // First attempt: pending code but boxes not present yet → skip WITHOUT flagging.
+    const root = new FakeNode('div');
+    const doc = new FakeDeviceDocument(root);
+    const messenger = messengerFor('WDJB-MJHT');
+
+    const first = await tryAutofillDeviceCode(doc as unknown as Document, messenger);
+    expect(first).toEqual({ action: 'skipped', reason: 'no-input' });
+
+    // Boxes render; a subsequent attempt on the SAME document must fill (flag not set).
+    root.append(...codePage({ splitInputs: 8 }).children);
+    const second = await tryAutofillDeviceCode(doc as unknown as Document, messenger);
+    expect(second.action).toBe('filled');
+    expect((root.querySelectorAll('input[id^="user-code-"]') as FakeNode[]).map((i) => i.value).join('')).toBe(
+      'WDJBMJHT',
+    );
   });
 });
 
 // ---------------------------------------------------------------------------
-// installDeviceAutofill lifecycle
+// tryAutofillDeviceCode — "Verify Session" interstitial
+// ---------------------------------------------------------------------------
+
+describe('tryAutofillDeviceCode — interstitial', () => {
+  it('auto-advances the lone "Continue as X" when a pending code exists', async () => {
+    const root = interstitialPage();
+    const doc = new FakeDeviceDocument(root);
+
+    const result = await tryAutofillDeviceCode(doc as unknown as Document, messengerFor('WDJB-MJHT'));
+
+    expect(result).toEqual({ action: 'advanced-interstitial' });
+    expect((doc.querySelector('input[type="submit"]') as FakeNode).clicks).toBe(1);
+  });
+
+  it('does NOTHING on the interstitial when there is no pending code', async () => {
+    const root = interstitialPage();
+    const doc = new FakeDeviceDocument(root);
+
+    const result = await tryAutofillDeviceCode(doc as unknown as Document, messengerFor(null));
+
+    expect(result).toEqual({ action: 'skipped', reason: 'no-code' });
+    expect((doc.querySelector('input[type="submit"]') as FakeNode).clicks).toBe(0);
+  });
+
+  it('does NOTHING when a multi-account picker is shown (lets the user choose)', async () => {
+    const root = interstitialPage({ accounts: 2 });
+    const doc = new FakeDeviceDocument(root);
+
+    const result = await tryAutofillDeviceCode(doc as unknown as Document, messengerFor('WDJB-MJHT'));
+
+    expect(result).toEqual({ action: 'skipped', reason: 'no-input' });
+    const submits = doc.querySelectorAll('input[type="submit"]') as FakeNode[];
+    expect(submits.every((s) => s.clicks === 0)).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// installDeviceAutofill lifecycle (+ MutationObserver path)
 // ---------------------------------------------------------------------------
 
 describe('installDeviceAutofill', () => {
   it('attempts once initially and de-dupes across turbo:load re-fires; disposer unbinds', async () => {
-    const area = new FakeStorageArea();
-    const storage = await seedCode(area);
-    const root = devicePage();
+    const root = codePage({ splitInputs: 8 });
     const doc = new FakeDeviceDocument(root);
     const win = new FakeDeviceWindow();
 
     const dispose = installDeviceAutofill(
       { window: win as unknown as Window, document: doc as unknown as Document },
-      storage,
+      messengerFor('WDJB-MJHT'),
     );
 
-    // Initial attempt fills + clicks once (the attempt is async; let it settle).
-    await vi.waitFor(() => expect((root.querySelector('button') as FakeNode).clicks).toBe(1));
+    const submit = doc.querySelector('input[type="submit"]') as FakeNode;
+    await vi.waitFor(() => expect(submit.clicks).toBe(1));
 
-    // A turbo:load re-fire must NOT fill/click again (de-dupe flag).
     win.dispatch('turbo:load');
     await Promise.resolve();
     await Promise.resolve();
-    expect((root.querySelector('button') as FakeNode).clicks).toBe(1);
+    expect(submit.clicks).toBe(1);
 
-    // Disposer removes every listener.
     dispose();
     expect(win.listenerCount('turbo:load')).toBe(0);
     expect(win.listenerCount('turbo:render')).toBe(0);
@@ -422,23 +576,69 @@ describe('installDeviceAutofill', () => {
     expect(win.listenerCount('popstate')).toBe(0);
   });
 
-  it('reads the pending code from the mocked chrome.storage.local when no storage is injected', async () => {
-    // Exercises the default-storage path (browser.storage.local → mocked chrome).
-    const area = new FakeStorageArea();
-    installChromeStorage(area);
-    await setPendingUserCode('WDJB-MJHT', area as unknown as PendingCodeStorage);
-
-    const root = devicePage();
+  it('arms a MutationObserver and fills code boxes that render AFTER the initial attempt', async () => {
+    // Start with an empty page (no boxes) but a pending code → observer is armed.
+    const root = new FakeNode('div');
     const doc = new FakeDeviceDocument(root);
     const win = new FakeDeviceWindow();
 
-    const dispose = installDeviceAutofill({
-      window: win as unknown as Window,
-      document: doc as unknown as Document,
-    });
-    await vi.waitFor(() =>
-      expect((root.querySelector('input[name="user_code"]') as FakeNode).value).toBe('WDJB-MJHT'),
+    const dispose = installDeviceAutofill(
+      { window: win as unknown as Window, document: doc as unknown as Document },
+      messengerFor('WDJB-MJHT'),
     );
+
+    // Initial attempt found nothing; the observer should now be live and a timeout armed.
+    await vi.waitFor(() => expect(FakeMutationObserver.live.size).toBe(1));
+    expect(win.pendingTimerCount()).toBe(1);
+
+    // The code boxes render; firing the observer re-attempts and fills them.
+    root.append(...codePage({ splitInputs: 8 }).children);
+    FakeMutationObserver.fire();
+
+    const submit = doc.querySelector('input[type="submit"]') as FakeNode;
+    await vi.waitFor(() => expect(submit.clicks).toBe(1));
+    expect((root.querySelectorAll('input[id^="user-code-"]') as FakeNode[]).map((i) => i.value).join('')).toBe(
+      'WDJBMJHT',
+    );
+    // Once filled the observer is disconnected (and its timeout cleared).
+    await vi.waitFor(() => expect(FakeMutationObserver.live.size).toBe(0));
+    expect(win.pendingTimerCount()).toBe(0);
+
+    dispose();
+  });
+
+  it('does NOT arm an observer when there is no pending code (manual visit)', async () => {
+    const root = new FakeNode('div');
+    const doc = new FakeDeviceDocument(root);
+    const win = new FakeDeviceWindow();
+
+    const dispose = installDeviceAutofill(
+      { window: win as unknown as Window, document: doc as unknown as Document },
+      messengerFor(null),
+    );
+
+    // Let the initial attempt settle; no observer, no timer.
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(FakeMutationObserver.live.size).toBe(0);
+    expect(win.pendingTimerCount()).toBe(0);
+    dispose();
+  });
+
+  it('disconnects the observer when its timeout fires (bounded wait)', async () => {
+    const root = new FakeNode('div');
+    const doc = new FakeDeviceDocument(root);
+    const win = new FakeDeviceWindow();
+
+    const dispose = installDeviceAutofill(
+      { window: win as unknown as Window, document: doc as unknown as Document },
+      messengerFor('WDJB-MJHT'),
+    );
+
+    await vi.waitFor(() => expect(FakeMutationObserver.live.size).toBe(1));
+    // Fire the single pending timer (the observe timeout) → observer disconnects.
+    win.runTimer(1);
+    expect(FakeMutationObserver.live.size).toBe(0);
     dispose();
   });
 });
