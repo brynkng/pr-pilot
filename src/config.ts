@@ -26,7 +26,7 @@
  * empty, the options page's Client ID field is used instead (see
  * {@link resolveClientId}).
  */
-export const GITHUB_OAUTH_CLIENT_ID = 'Ov23liVIbjQUkbLXje1h' as const;
+export const GITHUB_OAUTH_CLIENT_ID = 'Iv23liWoAZiM1QFMyMLe' as const;
 
 /**
  * The baked-in **GitHub App slug** — the app's handle in its install URL,
@@ -35,7 +35,7 @@ export const GITHUB_OAUTH_CLIENT_ID = 'Ov23liVIbjQUkbLXje1h' as const;
  * the install link shown when a repo lacks the app installation. When empty,
  * the options page's App Slug field is used instead (see {@link resolveAppSlug}).
  */
-export const GITHUB_APP_SLUG = '' as const;
+export const GITHUB_APP_SLUG = 'pr-story-reviews' as const;
 
 /**
  * Storage key for an options-entered App Slug override. Kept alongside the
