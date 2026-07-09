@@ -22,15 +22,20 @@
 import browser from 'webextension-polyfill';
 import {
   GET_MANIFEST,
+  GET_REVIEW_STATE,
   type GetManifestRequest,
   type GetManifestResponse,
+  type GetReviewStateRequest,
+  type GetReviewStateResponse,
   type PrCoordinates,
 } from '../background/messages.js';
 import type { NarrativeManifest } from '../manifest-model/schema.js';
+import { reconcileReviewState, type ReconcileResult } from '../storage/state.js';
 import {
   mountReader,
   mountVerdicts,
   makeVerdictMessenger,
+  renderRecap,
   type ReaderHandle,
   type VerdictMessenger,
 } from './ui/index.js';
@@ -141,9 +146,18 @@ export function renderManifest(
   container: ShadowRoot | HTMLElement,
   manifest: NarrativeManifest,
   messenger: VerdictMessenger = defaultVerdictMessenger(),
+  recap?: ReconcileResult,
 ): void {
   const doc = container.ownerDocument ?? document;
   container.replaceChildren();
+
+  // Re-entry recap (U8/R13): a short "since your last look" summary above the
+  // reader, shown only when prior verdicts existed. `renderRecap` returns
+  // undefined on a first visit, so nothing is mounted then.
+  if (recap) {
+    const recapPanel = renderRecap(doc, recap);
+    if (recapPanel) container.appendChild(recapPanel);
+  }
 
   // Two sibling sub-containers so reader/verdict re-renders don't clobber each other.
   const readerHost = doc.createElement('div');
@@ -211,6 +225,8 @@ export function renderInstallGate(
 /** The messaging surface the content script needs (injectable for tests). */
 export interface ContentMessenger {
   sendMessage(message: GetManifestRequest): Promise<GetManifestResponse>;
+  /** Fetch persisted review state for the PR (U8 reopen reconciliation). */
+  getReviewState(message: GetReviewStateRequest): Promise<GetReviewStateResponse>;
 }
 
 /** Default messenger backed by `browser.runtime.sendMessage`. */
@@ -218,6 +234,8 @@ function defaultMessenger(): ContentMessenger {
   return {
     sendMessage: (message) =>
       browser.runtime.sendMessage(message) as Promise<GetManifestResponse>,
+    getReviewState: (message) =>
+      browser.runtime.sendMessage(message) as Promise<GetReviewStateResponse>,
   };
 }
 
@@ -228,6 +246,37 @@ function defaultMessenger(): ContentMessenger {
  */
 function defaultVerdictMessenger(): VerdictMessenger {
   return makeVerdictMessenger((message) => browser.runtime.sendMessage(message));
+}
+
+/**
+ * Fetch any persisted review state for this PR and reconcile it against the
+ * freshly-built manifest (U8/R12/R13). On success the manifest's `verdicts` are
+ * seeded IN PLACE with the carried-forward set (so the verdict UI shows them as
+ * already recorded) and the {@link ReconcileResult} is returned for the recap.
+ *
+ * Resilient by construction: any failure (SW relay error, no stored state) leaves
+ * the manifest's verdicts untouched and returns `undefined` — the reviewer simply
+ * gets a fresh review rather than a broken overlay. Nothing here can throw.
+ */
+async function reconcileOnReopen(
+  manifest: NarrativeManifest,
+  messenger: ContentMessenger,
+): Promise<ReconcileResult | undefined> {
+  try {
+    const stateResponse = await messenger.getReviewState({
+      type: GET_REVIEW_STATE,
+      target: 'sw',
+      pr: manifest.pr,
+    });
+    if (!stateResponse.ok) return undefined;
+    const result = reconcileReviewState(manifest, stateResponse.state);
+    // Seed the manifest with the carried verdicts so the verdict controller picks
+    // them up (it reads `manifest.verdicts` on construction).
+    manifest.verdicts = result.carried;
+    return result;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -283,7 +332,11 @@ export async function mountOverlay(
     const request: GetManifestRequest = { type: GET_MANIFEST, target: 'sw', coordinates: coords };
     const response = await messenger.sendMessage(request);
     if (response.ok) {
-      renderManifest(root, response.manifest, verdictMessenger);
+      // Reopen reconciliation (U8/R12/R13): carry prior verdicts forward onto
+      // unchanged chunks (contentHash-primary) and recap what changed. A failed
+      // state fetch must not block the Reader — degrade to a fresh review.
+      const recap = await reconcileOnReopen(response.manifest, messenger);
+      renderManifest(root, response.manifest, verdictMessenger, recap);
     } else if (response.appNotInstalled) {
       // Install-gating (U3.1): show an actionable prompt (+ install link if any).
       renderInstallGate(root, response.error, response.installUrl);
