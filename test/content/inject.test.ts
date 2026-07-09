@@ -26,7 +26,7 @@ import {
   renderManifest,
   type ContentMessenger,
 } from '../../src/content/inject.js';
-import type { GetManifestResponse } from '../../src/background/messages.js';
+import type { GetManifestResponse, GetReviewStateResponse } from '../../src/background/messages.js';
 import type { NarrativeManifest } from '../../src/manifest-model/schema.js';
 import { VERDICT_PANEL_PART, type VerdictMessenger } from '../../src/content/ui/verdicts.js';
 import { FakeDocument, FakeWindow, type FakeElement, type FakeShadowRoot } from './_dom.js';
@@ -71,6 +71,9 @@ function okMessenger(): ContentMessenger & { calls: number } {
     async sendMessage(): Promise<GetManifestResponse> {
       m.calls += 1;
       return { ok: true, manifest: manifest() };
+    },
+    async getReviewState(): Promise<GetReviewStateResponse> {
+      return { ok: true, state: { verdicts: [] } };
     },
   };
   return m;
@@ -215,11 +218,86 @@ describe('mountOverlay (content↔SW round-trip)', () => {
     expect(messenger.calls).toBe(0);
   });
 
+  // U8 reopen reconciliation: on reopening a partly-reviewed PR, prior verdicts
+  // carry forward onto unchanged chunks and a recap summarizes the delta.
+  it('carries a matching prior verdict forward and renders no recap noise for a first visit', async () => {
+    const doc = new FakeDocument();
+    // No stored state (okMessenger returns empty) → fresh review, no recap panel.
+    const mounted = await mountOverlay(
+      { location: { pathname: PR_PATH } as Location, document: doc as unknown as Document },
+      okMessenger(),
+    );
+    expect(mounted).toBe(true);
+    const root = doc.getElementById(OVERLAY_HOST_ID)?.shadowRoot;
+    expect(findByAttr(root as unknown as FakeElement, 'part', 'recap')).toHaveLength(0);
+  });
+
+  it('reconciles stored state on reopen: carries an unchanged chunk, recaps a changed one', async () => {
+    const doc = new FakeDocument();
+    // The manifest fixture has chunk c1 (path src/index.ts) at contentHash 'h1'.
+    // Stored: an approve on c1 with the SAME hash (carries), plus a comment on a
+    // now-changed chunk whose stored hash no longer exists (→ stale/recap).
+    const messenger: ContentMessenger = {
+      async sendMessage(): Promise<GetManifestResponse> {
+        return { ok: true, manifest: manifest() };
+      },
+      async getReviewState(): Promise<GetReviewStateResponse> {
+        return {
+          ok: true,
+          state: {
+            verdicts: [
+              { chunkId: 'c1', chunkContentHash: 'h1', kind: 'approve' },
+              { chunkId: 'src/old.ts#2', chunkContentHash: 'stale-hash', kind: 'comment' },
+            ],
+          },
+        };
+      },
+    };
+    await mountOverlay(
+      { location: { pathname: PR_PATH } as Location, document: doc as unknown as Document },
+      messenger,
+    );
+    const rootEl = doc.getElementById(OVERLAY_HOST_ID)?.shadowRoot as unknown as FakeElement;
+    // The recap panel is present and reports 1 carried + 1 stale (src/old.ts).
+    expect(findByAttr(rootEl, 'part', 'recap')).toHaveLength(1);
+    expect(findByAttr(rootEl, 'part', 'recap-carried')[0]!.getAttribute('data-carried-count')).toBe('1');
+    const staleItems = findByAttr(rootEl, 'part', 'recap-stale-item');
+    expect(staleItems).toHaveLength(1);
+    expect(staleItems[0]!.collectText()).toContain('src/old.ts');
+    // The carried approve seeded the manifest, so the verdict panel shows 1 recorded.
+    expect(findByAttr(rootEl, 'part', 'verdict-count')[0]!.getAttribute('data-verdict-count')).toBe('1');
+  });
+
+  it('degrades to a fresh review when the review-state fetch fails (no throw)', async () => {
+    const doc = new FakeDocument();
+    const messenger: ContentMessenger = {
+      async sendMessage(): Promise<GetManifestResponse> {
+        return { ok: true, manifest: manifest() };
+      },
+      async getReviewState(): Promise<GetReviewStateResponse> {
+        throw new Error('SW relay died');
+      },
+    };
+    const mounted = await mountOverlay(
+      { location: { pathname: PR_PATH } as Location, document: doc as unknown as Document },
+      messenger,
+    );
+    expect(mounted).toBe(true);
+    const rootEl = doc.getElementById(OVERLAY_HOST_ID)?.shadowRoot as unknown as FakeElement;
+    // Reader still mounts; no recap; no verdicts seeded.
+    expect(rootEl.collectText()).toContain('Entry point');
+    expect(findByAttr(rootEl, 'part', 'recap')).toHaveLength(0);
+    expect(findByAttr(rootEl, 'part', 'verdict-count')[0]!.getAttribute('data-verdict-count')).toBe('0');
+  });
+
   it('surfaces an SW error into the overlay without throwing', async () => {
     const doc = new FakeDocument();
     const messenger: ContentMessenger = {
       async sendMessage(): Promise<GetManifestResponse> {
         return { ok: false, error: 'no token configured' };
+      },
+      async getReviewState(): Promise<GetReviewStateResponse> {
+        return { ok: true, state: { verdicts: [] } };
       },
     };
     const mounted = await mountOverlay(
@@ -243,6 +321,9 @@ describe('mountOverlay (content↔SW round-trip)', () => {
           installUrl: 'https://github.com/apps/pr-narrative-reader/installations/new',
         };
       },
+      async getReviewState(): Promise<GetReviewStateResponse> {
+        return { ok: true, state: { verdicts: [] } };
+      },
     };
     const mounted = await mountOverlay(
       { location: { pathname: PR_PATH } as Location, document: doc as unknown as Document },
@@ -264,6 +345,9 @@ describe('mountOverlay (content↔SW round-trip)', () => {
     const messenger: ContentMessenger = {
       async sendMessage(): Promise<GetManifestResponse> {
         return { ok: false, error: "The app isn't installed on this repository.", appNotInstalled: true };
+      },
+      async getReviewState(): Promise<GetReviewStateResponse> {
+        return { ok: true, state: { verdicts: [] } };
       },
     };
     await mountOverlay(

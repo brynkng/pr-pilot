@@ -29,6 +29,7 @@ import {
   findInterstitialContinue,
   findSplitCodeInputs,
   installDeviceAutofill,
+  isAuthorizePage,
   isFailurePage,
   tryAutofillDeviceCode,
   type DeviceCodeMessenger,
@@ -282,6 +283,68 @@ function codePage(
   return rootNode;
 }
 
+/**
+ * Build GitHub's REAL Device Activation layout (observed live): NINE inputs
+ * `user-code-0…8` where `user-code-4` is a hidden `readonly`+`d-none` dash
+ * SEPARATOR that is OFF the focus chain (box 3's `data-next` jumps to box 5).
+ * The eight real code boxes carry `data-next`/`data-previous`. This is the
+ * layout the old code mis-filled (mapping 8 chars onto 9 boxes).
+ */
+function githubDeviceCodePage(opts: { button?: 'continue' | 'authorize' | 'none' } = {}): FakeNode {
+  const form = new FakeNode('form');
+  const next: Record<number, string | null> = {
+    0: 'user-code-1', 1: 'user-code-2', 2: 'user-code-3', 3: 'user-code-5',
+    5: 'user-code-6', 6: 'user-code-7', 7: 'user-code-8', 8: null,
+  };
+  const prev: Record<number, string | null> = {
+    0: null, 1: 'user-code-0', 2: 'user-code-1', 3: 'user-code-2',
+    5: 'user-code-3', 6: 'user-code-5', 7: 'user-code-6', 8: 'user-code-7',
+  };
+  for (let i = 0; i <= 8; i += 1) {
+    if (i === 4) {
+      // The hidden dash separator: readonly, d-none, no maxlength, no chain.
+      form.append(new FakeNode('input', { id: 'user-code-4', name: 'user-code-4', type: 'text', class: 'd-none', readonly: 'readonly' }));
+      continue;
+    }
+    const attrs: Record<string, string> = {
+      id: `user-code-${i}`, name: `user-code-${i}`, type: 'text', maxlength: '1',
+      class: 'form-control js-user-code-field h1',
+    };
+    if (next[i]) attrs['data-next'] = next[i] as string;
+    if (prev[i]) attrs['data-previous'] = prev[i] as string;
+    form.append(new FakeNode('input', attrs));
+  }
+  const kind = opts.button ?? 'continue';
+  if (kind === 'continue') form.append(new FakeNode('input', { type: 'submit', value: 'Continue' }));
+  else if (kind === 'authorize') {
+    const b = new FakeNode('button', { type: 'submit' });
+    b.textContent = 'Authorize application';
+    form.append(b);
+  }
+  const rootNode = new FakeNode('div');
+  rootNode.append(form);
+  return rootNode;
+}
+
+/**
+ * Build GitHub's authorize/confirmation page (`/login/device/confirmation`):
+ * a HIDDEN `input[name="user_code"]` plus TWO `button[name="authorize"]` submits —
+ * value 1 = "Authorize" (grant), value 0 = "Cancel" (deny). This is the page the
+ * autofill was wrongly filling + clicking Cancel on.
+ */
+function confirmationPage(): FakeNode {
+  const form = new FakeNode('form');
+  form.append(new FakeNode('input', { name: 'user_code', type: 'hidden', value: 'WDJB-MJHT' }));
+  const authorize = new FakeNode('button', { name: 'authorize', value: '1', type: 'submit' });
+  authorize.textContent = 'Authorize';
+  const cancel = new FakeNode('button', { name: 'authorize', value: '0', type: 'submit' });
+  cancel.textContent = 'Cancel';
+  form.append(authorize, cancel);
+  const rootNode = new FakeNode('div');
+  rootNode.append(form);
+  return rootNode;
+}
+
 /** Build the "Verify Session" interstitial: N "Continue as <user>" submits, no inputs. */
 function interstitialPage(opts: { accounts?: number } = {}): FakeNode {
   const form = new FakeNode('form');
@@ -377,6 +440,25 @@ describe('findCodeInputs / findSplitCodeInputs / findContinueButton', () => {
       (n as unknown as FakeNode).getAttribute('id'),
     );
     expect(sorted).toEqual(['user-code-0', 'user-code-1', 'user-code-2']);
+  });
+
+  it("excludes GitHub's hidden dash separator and orders by the data-next chain", () => {
+    // The real layout: 9 inputs, user-code-4 is a readonly/d-none separator off
+    // the focus chain (3 → 5). We must return exactly the 8 real code boxes in
+    // chain order, never the separator (mapping 8 chars onto 9 boxes was the bug).
+    const root = githubDeviceCodePage();
+    const split = findSplitCodeInputs(root as unknown as ParentNode);
+    expect(split.map((i) => (i as unknown as FakeNode).getAttribute('id'))).toEqual([
+      'user-code-0',
+      'user-code-1',
+      'user-code-2',
+      'user-code-3',
+      'user-code-5',
+      'user-code-6',
+      'user-code-7',
+      'user-code-8',
+    ]);
+    expect(findCodeInputs(root as unknown as ParentNode)).toHaveLength(8);
   });
 
   it('falls back to the single user_code field when no split boxes exist', () => {
@@ -491,6 +573,27 @@ describe('tryAutofillDeviceCode — code page', () => {
     expect(submit.clicks).toBe(1);
   });
 
+  it("fills GitHub's REAL 9-input layout correctly (skips the dash separator) and clicks Continue", async () => {
+    // Regression for the reported bug: 8-char code, 9 boxes, user-code-4 hidden
+    // separator. Old code shifted every char past the separator and left a 9≠8
+    // completeness mismatch (never clicking Continue). Now: 8 real boxes filled
+    // 1:1, the separator stays empty, and Continue is clicked.
+    const root = githubDeviceCodePage();
+    const doc = new FakeDeviceDocument(root);
+
+    const result = await tryAutofillDeviceCode(doc as unknown as Document, messengerFor('WDJB-MJHT'));
+
+    expect(result).toEqual({ action: 'filled', clickedContinue: true, inputs: 8 });
+    // The eight real code boxes hold the de-hyphenated code, in order.
+    const byId = (id: string) =>
+      (root.querySelectorAll('input[id^="user-code-"]') as FakeNode[]).find((i) => i.getAttribute('id') === id);
+    expect(['user-code-0', 'user-code-1', 'user-code-2', 'user-code-3', 'user-code-5', 'user-code-6', 'user-code-7', 'user-code-8']
+      .map((id) => byId(id)?.value).join('')).toBe('WDJBMJHT');
+    // The hidden separator box must NOT have been written.
+    expect(byId('user-code-4')?.value).toBe('');
+    expect((doc.querySelector('input[type="submit"]') as FakeNode).clicks).toBe(1);
+  });
+
   it('does NOT set the done-flag on a no-input skip (a later attempt still fills)', async () => {
     // First attempt: pending code but boxes not present yet → skip WITHOUT flagging.
     const root = new FakeNode('div');
@@ -550,6 +653,56 @@ describe('tryAutofillDeviceCode — interstitial', () => {
 // ---------------------------------------------------------------------------
 // tryAutofillDeviceCode — GitHub device FAILURE page
 // ---------------------------------------------------------------------------
+
+describe('authorize/confirmation page — never fill, never click (regression: auto-deny)', () => {
+  it('findContinueButton never returns the Cancel (deny) button on the confirmation page', () => {
+    // Both Authorize and Cancel are <button name="authorize"> submits. Excluding
+    // only "Authorize" text used to pick "Cancel" → auto-deny. Now: neither.
+    const root = confirmationPage();
+    expect(findContinueButton(root as unknown as ParentNode)).toBeUndefined();
+  });
+
+  it('findContinueButton picks Continue, not Cancel, when both are present', () => {
+    const form = new FakeNode('form');
+    const cancel = new FakeNode('button', { type: 'submit' });
+    cancel.textContent = 'Cancel';
+    const cont = new FakeNode('input', { type: 'submit', value: 'Continue' });
+    form.append(cancel, cont); // Cancel first in DOM — must still be skipped
+    const root = new FakeNode('div');
+    root.append(form);
+    const btn = findContinueButton(root as unknown as ParentNode) as unknown as FakeNode;
+    expect(btn.getAttribute('value')).toBe('Continue');
+  });
+
+  it('findCodeInputs ignores the hidden user_code field on the confirmation page', () => {
+    expect(findCodeInputs(confirmationPage() as unknown as ParentNode)).toEqual([]);
+  });
+
+  it('isAuthorizePage matches by URL and by the authorize button', () => {
+    expect(isAuthorizePage({ location: { pathname: '/login/device/confirmation' } } as unknown as Document)).toBe(true);
+    // URL differs but the grant control is present → still guarded.
+    expect(
+      isAuthorizePage({
+        location: { pathname: '/login/device' },
+        querySelector: (s: string) => (/authorize/.test(s) ? {} : null),
+      } as unknown as Document),
+    ).toBe(true);
+    expect(isAuthorizePage({ location: { pathname: '/login/device' }, querySelector: () => null } as unknown as Document)).toBe(false);
+  });
+
+  it('tryAutofillDeviceCode STOPS on the authorize page: reached-authorize, zero clicks', async () => {
+    const root = confirmationPage();
+    const doc = new FakeDeviceDocument(root);
+    (doc as unknown as { location: { pathname: string } }).location = {
+      pathname: '/login/device/confirmation',
+    };
+    const result = await tryAutofillDeviceCode(doc as unknown as Document, messengerFor('WDJB-MJHT'));
+    expect(result).toEqual({ action: 'reached-authorize' });
+    // Neither Authorize nor Cancel was clicked.
+    const clicks = (root.querySelectorAll('button') as FakeNode[]).map((b) => b.clicks);
+    expect(clicks.every((c) => c === 0)).toBe(true);
+  });
+});
 
 describe('device failure page', () => {
   it('isFailurePage matches only the /login/device/failure path', () => {
