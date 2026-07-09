@@ -422,11 +422,13 @@ async function bootstrapDeviceFlow(doc: Document): Promise<void> {
       dfStatusEl.setAttribute('data-tone', tone);
     },
     setConnection(connected) {
-      if (!connectionEl) return;
-      connectionEl.textContent = connected
-        ? 'GitHub connected — a token is stored.'
-        : 'Not connected — sign in or paste a token below.';
-      connectionEl.setAttribute('data-connected', connected ? 'true' : 'false');
+      if (connectionEl) {
+        connectionEl.textContent = connected ? '✓ GitHub connected' : 'Not connected';
+        connectionEl.setAttribute('data-connected', connected ? 'true' : 'false');
+      }
+      // Drive the page's state-adaptive layout (see index.html): connected →
+      // compact status + collapsed Settings; disconnected → the Connect CTA.
+      doc.body?.setAttribute('data-connected', connected ? 'true' : 'false');
     },
   };
   if (appSlugInput instanceof HTMLInputElement) {
@@ -437,6 +439,31 @@ async function bootstrapDeviceFlow(doc: Document): Promise<void> {
   const { refreshConnection } = bindDeviceFlow(elements, {
     sendMessage: (message) => browser.runtime.sendMessage(message),
   });
+
+  // Disconnect: clear the stored credential (device-flow token or PAT — one
+  // store) and flip the UI back to the not-connected state. Lives here (the
+  // browser-only bootstrap) rather than in the tested `bindDeviceFlow` so the
+  // wiring test's element surface stays unchanged.
+  const disconnectButton = doc.getElementById('disconnect');
+  if (disconnectButton instanceof HTMLButtonElement) {
+    const provider = new GithubUserTokenProvider();
+    disconnectButton.addEventListener('click', () => {
+      void (async () => {
+        disconnectButton.disabled = true;
+        try {
+          await provider.clear();
+          elements.showCode({ visible: false });
+          elements.setConnection(false);
+          elements.setStatus('Disconnected. Your stored token was removed.', 'neutral');
+        } catch (err) {
+          elements.setStatus(`Could not disconnect: ${errorMessage(err)}`, 'error');
+        } finally {
+          disconnectButton.disabled = false;
+        }
+      })();
+    });
+  }
+
   void refreshConnection();
 }
 

@@ -10,13 +10,16 @@
       transits the github.com page world. Two paths converge on ONE stored
       credential (chrome.storage.local @ TRUSTED_CONTEXTS), read only by the
       service worker:
-        1. Connect GitHub — GitHub App Device Flow (secret-less, no backend). The
-           SW runs the flow and persists the user-to-server token bundle (access +
-           refresh + expiries), refreshing it silently before it expires.
+        1. Connect GitHub — GitHub App Device Flow (secret-less, no backend).
         2. Paste a fine-grained PAT (fallback), persisted by index.ts.
 
-      Content Security Policy is inherited from the manifest; all script is in the
-      bundled index.js (no inline handlers) so it satisfies MV3's default CSP.
+      The page is STATE-ADAPTIVE (index.ts sets <body data-connected>): once
+      connected it collapses to a compact status line, with all config + the PAT
+      fallback tucked inside a "Settings" disclosure. Before connecting it leads
+      with the Connect button; the long explainer lives behind "How it works".
+
+      CSP is inherited from the manifest; all script is in the bundled index.js
+      (no inline handlers) so it satisfies MV3's default CSP.
     -->
     <style>
       :root {
@@ -26,12 +29,12 @@
       }
       body {
         margin: 0;
-        padding: 1.5rem 1.75rem;
+        padding: 1.25rem 1.4rem;
         max-width: 40rem;
         line-height: 1.5;
       }
       h1 {
-        font-size: 1.15rem;
+        font-size: 1.05rem;
         margin: 0 0 0.5rem;
       }
       p {
@@ -93,6 +96,10 @@
         font-size: 0.8rem;
         opacity: 0.8;
       }
+      .explainer {
+        font-size: 0.85rem;
+        opacity: 0.85;
+      }
       code {
         font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
         font-size: 0.8rem;
@@ -100,12 +107,12 @@
       hr {
         border: none;
         border-top: 1px solid #8884;
-        margin: 1.75rem 0 1.25rem;
+        margin: 1.25rem 0 1rem;
       }
       .connection {
-        font-size: 0.85rem;
+        font-size: 0.9rem;
         font-weight: 600;
-        margin: 0.25rem 0 0.75rem;
+        margin: 0.25rem 0 0.5rem;
       }
       .connection[data-connected='true'] {
         color: #15803d;
@@ -129,103 +136,134 @@
         letter-spacing: 0.12em;
         user-select: all;
       }
-      .fallback-summary {
+      details.disclosure {
+        margin-top: 1rem;
+      }
+      details.disclosure > summary {
         cursor: pointer;
         font-weight: 600;
         font-size: 0.9rem;
-        margin-top: 0.5rem;
+      }
+      details.disclosure[open] > summary {
+        margin-bottom: 0.25rem;
+      }
+      /* State-adaptive visibility — index.ts sets <body data-connected>. */
+      .only-connected,
+      .only-disconnected {
+        display: none;
+      }
+      body[data-connected='false'] .only-disconnected {
+        display: block;
+      }
+      body[data-connected='true'] .only-connected {
+        display: block;
+      }
+      body[data-connected='true'] .row.only-connected {
+        display: flex;
       }
     </style>
   </head>
-  <body>
-    <h1>PR Narrative Reader — connect GitHub</h1>
+  <body data-connected="loading">
+    <h1>PR Narrative Reader</h1>
 
     <p id="connection-state" class="connection" data-connected="false" role="status" aria-live="polite">
-      Not connected — sign in or paste a token below.
+      Checking connection…
     </p>
 
-    <p>
-      Sign in with GitHub to read pull requests and submit reviews. This uses the
-      <strong>PR Narrative Reader GitHub App</strong> via <strong>Device Flow</strong> — a browser
-      authorize-page grant with no client secret and no backend. The resulting token is stored in
-      <code>chrome.storage.local</code> (trusted contexts only), read only by the extension's
-      service worker, and refreshed silently before it expires.
-    </p>
-    <p class="hint">
-      The app must be installed on each repository you review (an org admin installs it). Access is
-      governed by that installation and the app's fine-grained permissions — not a broad
-      <code>repo</code> scope.
-    </p>
-
-    <div class="row">
-      <button id="connect" type="button">Connect GitHub</button>
+    <!-- Shown only before a connection exists. -->
+    <div class="only-disconnected">
+      <div class="row">
+        <button id="connect" type="button">Connect GitHub</button>
+      </div>
+      <p class="explainer">
+        Sign in to read pull requests and submit reviews — GitHub App Device Flow, no client secret,
+        no backend.
+      </p>
+      <details class="disclosure">
+        <summary>How it works</summary>
+        <p>
+          This uses the <strong>PR Narrative Reader GitHub App</strong> via <strong>Device Flow</strong>:
+          you approve on a GitHub authorize page, and the resulting token is stored in
+          <code>chrome.storage.local</code> (trusted contexts only), read only by the extension's
+          service worker, and refreshed silently before it expires.
+        </p>
+        <p class="hint">
+          The app must be installed on each repository you review (an org admin installs it). Access
+          is governed by that installation and the app's fine-grained permissions — not a broad
+          <code>repo</code> scope.
+        </p>
+      </details>
     </div>
 
-    <label for="client-id">GitHub App Client ID</label>
-    <input
-      id="client-id"
-      type="text"
-      autocomplete="off"
-      spellcheck="false"
-      placeholder="Iv1.… (only needed if not bundled in this build)"
-    />
-    <p class="hint">
-      Only required when this build ships without a baked-in Client ID. The Client ID is not a
-      secret. It is remembered for next time.
-    </p>
-
-    <label for="app-slug">GitHub App slug</label>
-    <input
-      id="app-slug"
-      type="text"
-      autocomplete="off"
-      spellcheck="false"
-      placeholder="pr-narrative-reader (only needed if not bundled in this build)"
-    />
-    <p class="hint">
-      The app's handle in its install URL (<code>github.com/apps/&lt;slug&gt;</code>). Used only to
-      build the "install this app" link when a repo is missing the app. Not a secret; remembered for
-      next time.
-    </p>
-
+    <!-- Device Flow code area (shown by index.ts while a connect is in progress). -->
     <section id="device-code-section" class="device-code" hidden aria-live="polite">
-      <p style="margin-top: 0">
-        Enter this code on GitHub, then approve access:
-      </p>
+      <p style="margin-top: 0">Enter this code on GitHub, then approve access:</p>
       <div id="user-code" class="code"></div>
       <p style="margin-bottom: 0">
-        Open <a id="verify-link" href="https://github.com/login/device" target="_blank" rel="noopener noreferrer"></a>
-        (opened automatically). Leave this page open until it says <strong>Connected</strong>.
+        Open
+        <a id="verify-link" href="https://github.com/login/device" target="_blank" rel="noopener noreferrer"></a>
+        (opened automatically). Leave this open until it says <strong>Connected</strong>.
       </p>
     </section>
 
     <div id="df-status" class="status" role="status" aria-live="polite"></div>
 
-    <hr />
+    <!-- Everything non-essential lives here, collapsed by default. -->
+    <details class="disclosure settings">
+      <summary>Settings</summary>
 
-    <details>
-      <summary class="fallback-summary">Or paste a token instead (fallback)</summary>
-      <p>
-        Paste a <strong>fine-grained personal access token</strong>. Scope it to the specific
-        repositories you review — not "all repositories" — with
-        <code>Pull requests: Read and write</code> and <code>Contents: Read</code>.
-      </p>
-      <p class="hint">
-        The token is stored in <code>chrome.storage.local</code> (trusted contexts only) and is read
-        only by the extension's service worker. It never leaves your browser and is never exposed to
-        the GitHub page.
-      </p>
-
-      <label for="token">Fine-grained PAT</label>
-      <input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="github_pat_…" />
-
-      <div class="row">
-        <button id="save" type="button">Save token</button>
-        <button id="reveal" type="button" class="secondary">Show</button>
-        <button id="clear" type="button" class="secondary">Clear stored token</button>
+      <div class="row only-connected">
+        <button id="disconnect" type="button" class="secondary">Disconnect GitHub</button>
       </div>
 
-      <div id="status" class="status" role="status" aria-live="polite"></div>
+      <label for="client-id">GitHub App Client ID</label>
+      <input
+        id="client-id"
+        type="text"
+        autocomplete="off"
+        spellcheck="false"
+        placeholder="Iv1.… (only if not bundled in this build)"
+      />
+      <p class="hint">
+        Only needed when this build ships without a baked-in Client ID. Not a secret; remembered for
+        next time.
+      </p>
+
+      <label for="app-slug">GitHub App slug</label>
+      <input
+        id="app-slug"
+        type="text"
+        autocomplete="off"
+        spellcheck="false"
+        placeholder="pr-story-reviews (only if not bundled in this build)"
+      />
+      <p class="hint">
+        Builds the "install this app" link (<code>github.com/apps/&lt;slug&gt;</code>) when a repo is
+        missing the app. Not a secret; remembered for next time.
+      </p>
+
+      <hr />
+
+      <details class="disclosure">
+        <summary>Paste a token instead (fallback)</summary>
+        <p>
+          Paste a <strong>fine-grained personal access token</strong> scoped to the specific
+          repositories you review — not "all repositories" — with
+          <code>Pull requests: Read and write</code> and <code>Contents: Read</code>. Stored in
+          <code>chrome.storage.local</code> (trusted contexts only); never exposed to the GitHub page.
+        </p>
+
+        <label for="token">Fine-grained PAT</label>
+        <input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="github_pat_…" />
+
+        <div class="row">
+          <button id="save" type="button">Save token</button>
+          <button id="reveal" type="button" class="secondary">Show</button>
+          <button id="clear" type="button" class="secondary">Clear stored token</button>
+        </div>
+
+        <div id="status" class="status" role="status" aria-live="polite"></div>
+      </details>
     </details>
 
     <script type="module" src="./index.js"></script>
