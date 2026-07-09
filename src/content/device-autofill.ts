@@ -18,9 +18,12 @@
  *     interstitial with a single `Continue as <user>` submit (NO code inputs). We
  *     auto-click that submit to advance (guarded: only "continue", never
  *     "authorize"; never when a multi-account picker is shown).
- *  2. `…/login/device?skip_account_picker=true` — "Device Activation": EIGHT
- *     single-char inputs `user-code-0…user-code-7` (each `maxlength=1`) plus a
- *     Continue submit. We fill one de-hyphenated char per box and click Continue.
+ *  2. `…/login/device?skip_account_picker=true` — "Device Activation": single-char
+ *     inputs (`maxlength=1`) plus a Continue submit. NOTE GitHub renders a hidden
+ *     dash SEPARATOR input mid-row (e.g. `user-code-4`, `readonly`+`d-none`, off
+ *     the focus chain), so the inputs are NOT a contiguous `0…7` — {@link
+ *     findSplitCodeInputs} excludes the separator and orders by GitHub's own
+ *     `data-next` chain. We fill one de-hyphenated char per real box, click Continue.
  *  3. The OAuth grant page — we STOP here: we NEVER click **Authorize** /
  *     **Authorize application**; granting the scope must be a conscious user act.
  *
@@ -56,6 +59,15 @@ const AUTHORIZE_LABELS = ['authorize'] as const;
 
 /** Button labels that advance a device-flow page WITHOUT granting the scope. */
 const CONTINUE_LABELS = ['continue'] as const;
+
+/**
+ * Button labels that DENY / cancel the grant. These must NEVER be auto-clicked —
+ * GitHub's authorize page (`/login/device/confirmation`) renders BOTH the grant
+ * ("Authorize") and the denial ("Cancel") as `<button name="authorize">` submits
+ * (value 1 vs 0). The old "any submit that isn't labelled Authorize" rule picked
+ * the Cancel button and silently denied access. We exclude these explicitly.
+ */
+const DENY_LABELS = ['cancel', 'deny', "don't authorize", 'do not authorize'] as const;
 
 /** How long the MutationObserver waits for late-rendered inputs before giving up. */
 const OBSERVE_TIMEOUT_MS = 20_000;
@@ -121,22 +133,88 @@ function buttonText(el: HTMLButtonElement | HTMLInputElement): string {
 }
 
 /**
+ * A `user-code-*` input that is NOT a real code box but a **separator/spacer**.
+ * GitHub's current Device Activation page renders NINE inputs `user-code-0…8`
+ * where `user-code-4` is a hidden dash separator (`readonly`, `class="d-none"`,
+ * no `maxlength`, and — tellingly — isolated from the focus chain: no `data-next`
+ * / `data-previous`). It must be excluded, or the 8 code chars get mapped onto 9
+ * boxes and everything after the separator is shifted into the wrong box (which
+ * both scrambles the submitted code AND breaks the 8-vs-9 completeness check).
+ *
+ * A real code box is a single editable char cell. Guarded so the unit-test DOM
+ * stub (no `readOnly`/`class`) still treats its plain inputs as real boxes.
+ */
+function isSeparatorBox(input: HTMLInputElement): boolean {
+  if (input.readOnly === true || input.disabled === true) return true;
+  if (input.getAttribute('readonly') !== null || input.getAttribute('disabled') !== null) return true;
+  const cls = input.getAttribute('class');
+  if (typeof cls === 'string' && cls.split(/\s+/).includes('d-none')) return true;
+  return false;
+}
+
+/**
+ * A hidden input — never a user-fillable code box. `type=hidden` covers the
+ * authorize page's `input[name="user_code"]`; `type` is read via attribute so the
+ * test DOM stub (no `.type` property) is handled too.
+ */
+function isHiddenInput(input: HTMLInputElement): boolean {
+  const type = (input.getAttribute('type') ?? input.type ?? '').toLowerCase();
+  return type === 'hidden';
+}
+
+/**
  * The split single-char code boxes GitHub renders on the code page:
- * `user-code-0 … user-code-N`, matched by `id` OR `name`, sorted by the trailing
- * numeric index so char 0 lands in box 0. Empty when the page has no such boxes.
+ * `user-code-0 … user-code-N`, matched by `id` OR `name`. Separator boxes (the
+ * hidden dash cell) are dropped via {@link isSeparatorBox}. Ordering prefers
+ * GitHub's OWN focus chain (`data-next` from the head box that has no
+ * `data-previous`) — which defines the exact code-box sequence and inherently
+ * skips the separator — and falls back to the trailing numeric index for older
+ * single-field layouts and the test stub (which carry no `data-*` chain). Empty
+ * when the page has no such boxes.
  */
 export function findSplitCodeInputs(root: ParentNode): HTMLInputElement[] {
-  const nodes = Array.from(
+  const all = Array.from(
     root.querySelectorAll<HTMLInputElement>(
       'input[id^="user-code-"], input[name^="user-code-"]',
     ),
+  ).filter((input) => !isSeparatorBox(input));
+
+  const keyOf = (input: HTMLInputElement): string =>
+    input.getAttribute('id') ?? input.getAttribute('name') ?? '';
+
+  // Prefer GitHub's own focus chain when the boxes carry it: walk `data-next`
+  // from the head (the box with no `data-previous`), which yields exactly the
+  // code boxes in entry order and skips any separator not already filtered.
+  const hasChain = all.some(
+    (i) => i.getAttribute('data-next') !== null || i.getAttribute('data-previous') !== null,
   );
+  if (hasChain) {
+    const byKey = new Map<string, HTMLInputElement>();
+    for (const i of all) {
+      const k = keyOf(i);
+      if (k) byKey.set(k, i);
+    }
+    const head = all.find((i) => i.getAttribute('data-previous') === null) ?? all[0];
+    const ordered: HTMLInputElement[] = [];
+    const seen = new Set<HTMLInputElement>();
+    let cur: HTMLInputElement | undefined = head;
+    let guard = 0;
+    while (cur && guard < 64 && !seen.has(cur)) {
+      guard += 1;
+      ordered.push(cur);
+      seen.add(cur);
+      const next = cur.getAttribute('data-next');
+      cur = next ? byKey.get(next) : undefined;
+    }
+    if (ordered.length > 0) return ordered;
+  }
+
+  // Fallback: sort by the trailing numeric index (`user-code-<n>`).
   const indexOf = (input: HTMLInputElement): number => {
-    const key = input.getAttribute('id') ?? input.getAttribute('name') ?? '';
-    const m = /user-code-(\d+)/.exec(key);
+    const m = /user-code-(\d+)/.exec(keyOf(input));
     return m && m[1] !== undefined ? Number.parseInt(m[1], 10) : Number.MAX_SAFE_INTEGER;
   };
-  return nodes.sort((a, b) => indexOf(a) - indexOf(b));
+  return all.sort((a, b) => indexOf(a) - indexOf(b));
 }
 
 /**
@@ -152,12 +230,18 @@ export function findCodeInputs(root: ParentNode): HTMLInputElement[] {
   const split = findSplitCodeInputs(root);
   if (split.length > 0) return split;
 
-  // 2. The canonical single field (older layouts).
+  // 2. The canonical single field (older layouts) — but NEVER a hidden field.
+  //    The authorize page (`/login/device/confirmation`) carries a HIDDEN
+  //    `input[name="user_code"]`; treating it as a fillable box wrongly put us on
+  //    the fill+submit path (which then clicked Cancel). A real entry field is
+  //    visible and of type text.
   const byName = root.querySelector<HTMLInputElement>('input[name="user_code"]');
-  if (byName) return [byName];
+  if (byName && !isHiddenInput(byName)) return [byName];
 
   // 3. A field whose name/id/placeholder/aria-label hints at a user/device code.
-  const hinted = Array.from(root.querySelectorAll<HTMLInputElement>('input')).filter((input) => {
+  const hinted = Array.from(root.querySelectorAll<HTMLInputElement>('input'))
+    .filter((input) => !isHiddenInput(input))
+    .filter((input) => {
     const hint = [
       input.getAttribute('name'),
       input.getAttribute('id'),
@@ -185,20 +269,22 @@ export function findContinueButton(root: ParentNode): HTMLButtonElement | undefi
     root.querySelectorAll<HTMLButtonElement | HTMLInputElement>('button, input[type="submit"]'),
   );
 
-  // A submit control that is NOT an Authorize button (covers the primary submit
-  // even when its label is localized/absent).
-  const submit = buttons.find(
-    (b) => isSubmit(b) && !textIncludesAny(buttonText(b), AUTHORIZE_LABELS),
-  );
-  if (submit) return submit as HTMLButtonElement;
+  // Never a grant (Authorize) OR a denial (Cancel/Deny) button. GitHub renders
+  // the denial as a plain `<button name="authorize" value="0">Cancel</button>`,
+  // which is a submit NOT labelled "authorize" — so excluding only Authorize
+  // would wrongly pick Cancel (the reported auto-deny bug). Exclude both.
+  const isSafe = (b: HTMLButtonElement | HTMLInputElement): boolean =>
+    !textIncludesAny(buttonText(b), AUTHORIZE_LABELS) &&
+    !textIncludesAny(buttonText(b), DENY_LABELS);
 
-  // Otherwise a control explicitly labelled "Continue" (and never "Authorize").
-  const labelled = buttons.find(
-    (b) =>
-      textIncludesAny(buttonText(b), CONTINUE_LABELS) &&
-      !textIncludesAny(buttonText(b), AUTHORIZE_LABELS),
-  );
-  return labelled ? (labelled as HTMLButtonElement) : undefined;
+  // Prefer a control explicitly labelled "Continue".
+  const labelled = buttons.find((b) => textIncludesAny(buttonText(b), CONTINUE_LABELS) && isSafe(b));
+  if (labelled) return labelled as HTMLButtonElement;
+
+  // Otherwise the primary submit — but only if it is neither Authorize nor Deny
+  // (covers a localized/absent "Continue" label on the code page).
+  const submit = buttons.find((b) => isSubmit(b) && isSafe(b));
+  return submit ? (submit as HTMLButtonElement) : undefined;
 }
 
 /**
@@ -216,7 +302,8 @@ export function findInterstitialContinue(root: ParentNode): HTMLButtonElement | 
   ).filter(
     (b) =>
       textIncludesAny(buttonText(b), CONTINUE_LABELS) &&
-      !textIncludesAny(buttonText(b), AUTHORIZE_LABELS),
+      !textIncludesAny(buttonText(b), AUTHORIZE_LABELS) &&
+      !textIncludesAny(buttonText(b), DENY_LABELS),
   );
   // A multi-account picker shows more than one "Continue as …" — don't choose.
   if (candidates.length !== 1) return undefined;
@@ -316,6 +403,7 @@ export type AutofillResult =
   | { action: 'filled'; clickedContinue: boolean; inputs: number }
   | { action: 'advanced-interstitial' }
   | { action: 'failure-page' }
+  | { action: 'reached-authorize' }
   | { action: 'skipped'; reason: 'no-code' | 'no-input' | 'already-done' };
 
 /** The id of the injected notice bar, so we only ever add one. */
@@ -329,6 +417,24 @@ const NOTICE_ID = 'prnr-device-failure-notice';
 export function isFailurePage(doc: Document): boolean {
   const path = doc.location?.pathname ?? '';
   return path.includes('/login/device/failure');
+}
+
+/**
+ * True on GitHub's device **authorization/confirmation** page — where the user
+ * grants (or denies) the scope. The autofill MUST stop here and touch nothing:
+ * granting is a conscious user act, and the page's Cancel button must never be
+ * auto-clicked. Detected by URL (`/login/device/confirmation`) OR the presence
+ * of the grant control (`button[name="authorize"]`), so a layout/URL change on
+ * one axis still trips the guard.
+ */
+export function isAuthorizePage(doc: Document): boolean {
+  const path = doc.location?.pathname ?? '';
+  if (path.includes('/login/device/confirmation')) return true;
+  try {
+    return doc.querySelector('button[name="authorize"], input[name="authorize"]') !== null;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -388,6 +494,14 @@ export async function tryAutofillDeviceCode(
       );
       showFailureNotice(doc);
       return { action: 'failure-page' };
+    }
+
+    // GitHub's AUTHORIZE/confirmation page: the code is already accepted and the
+    // user must consciously grant. STOP — never fill, never click (its Cancel
+    // button must not be auto-denied, its Authorize must be a user act).
+    if (isAuthorizePage(doc)) {
+      console.warn(`${LOG} on the authorize page — stopping; click Authorize yourself to grant access`);
+      return { action: 'reached-authorize' };
     }
 
     const code = await fetchPendingCode(messenger);
@@ -499,8 +613,15 @@ export function installDeviceAutofill(
 
   const attempt = (): void => {
     void tryAutofillDeviceCode(ctx.document, messenger).then((result) => {
-      // Once filled — or on a terminal failure page — we're done here; stop observing.
-      if (result.action === 'filled' || result.action === 'failure-page') teardownObserver();
+      // Terminal states: filled, the authorize page (user grants next), or the
+      // failure page — stop observing in all of them.
+      if (
+        result.action === 'filled' ||
+        result.action === 'failure-page' ||
+        result.action === 'reached-authorize'
+      ) {
+        teardownObserver();
+      }
     });
   };
 
@@ -534,9 +655,9 @@ export function installDeviceAutofill(
       teardownObserver();
       return;
     }
-    // Terminal (failure page) or a manual visit (no pending code): nothing will
-    // render, so don't arm the observer.
-    if (result.action === 'failure-page') return;
+    // Terminal (failure page, or the authorize page we deliberately stop on) or a
+    // manual visit (no pending code): nothing more will render, so don't observe.
+    if (result.action === 'failure-page' || result.action === 'reached-authorize') return;
     if (result.action === 'skipped' && result.reason === 'no-code') return;
     // 'no-input' (boxes/interstitial not there yet) or 'advanced-interstitial'
     // (the code page is loading) — watch for the elements to appear.
