@@ -29,9 +29,11 @@ import {
   prevIndex,
   projectManifest,
   skipToImportantIndex,
+  type ClassifiedChunk,
   type OrderMode,
   type ReaderProjection,
 } from './model.js';
+import { planBudget, type Budget } from './budget.js';
 import {
   append,
   makeButton,
@@ -90,23 +92,52 @@ export class ReaderController {
   readonly #reviewed = new Set<string>();
   #projection: ReaderProjection;
   #disposeKeydown: (() => void) | undefined;
+  /**
+   * The active attention budget (U9). `undefined` = no safe stop (walk the whole
+   * main flow — the default, so behavior is unchanged until a budget is set).
+   */
+  #budget: Budget | undefined = undefined;
+  /** The walkable chunks: the whole main flow, or just the above-line set (U9). */
+  #walk: ClassifiedChunk[] = [];
+  /** Below-the-safe-stop chunks, collapsed (only populated when a budget is set). */
+  #below: ClassifiedChunk[] = [];
 
   constructor(container: ReaderContainer, manifest: NarrativeManifest) {
     this.#container = container;
     this.#manifest = manifest;
     this.#projection = projectManifest(manifest, this.#order);
+    this.#recomputeWalk();
     // Seed reviewed-set from any verdicts already recorded (U7/U8 populate these).
     for (const v of manifest.verdicts) this.#reviewed.add(v.chunkId);
-    this.#index = this.#projection.main.length > 0 ? 0 : -1;
+    this.#index = this.#walk.length > 0 ? 0 : -1;
     this.#installKeyboard();
     this.render();
   }
 
+  /**
+   * Split the main flow into the walkable (above-the-line) set and the collapsed
+   * below-the-line pile per the active budget (U9). With no budget the whole main
+   * flow is walkable and nothing is below the line.
+   */
+  #recomputeWalk(): void {
+    const main = this.#projection.main;
+    if (this.#budget === undefined) {
+      this.#walk = main;
+      this.#below = [];
+      return;
+    }
+    const plan = planBudget(main, this.#budget);
+    const within = new Set<string>();
+    for (const b of plan.budgeted) if (b.withinBudget) within.add(b.chunk.id);
+    this.#walk = main.filter((e) => within.has(e.chunk.id));
+    this.#below = main.filter((e) => !within.has(e.chunk.id));
+  }
+
   // --- queryable state (also the U7 hook surface) ------------------------
 
-  /** The id of the currently-active main-flow chunk, or `undefined` if none. */
+  /** The id of the currently-active walkable chunk, or `undefined` if none. */
   get currentChunkId(): string | undefined {
-    const entry = this.#projection.main[this.#index];
+    const entry = this.#walk[this.#index];
     return entry?.chunk.id;
   }
 
@@ -115,14 +146,19 @@ export class ReaderController {
     return this.#order;
   }
 
-  /** The current index into the main-flow walk (`-1` when empty). */
+  /** The active attention budget, or `undefined` when no safe stop is set (U9). */
+  get budget(): Budget | undefined {
+    return this.#budget;
+  }
+
+  /** The current index into the walkable list (`-1` when empty). */
   get index(): number {
     return this.#index;
   }
 
-  /** Number of walkable (non-noise) chunks in the active order. */
+  /** Number of walkable chunks (above the safe stop, in the active order). */
   get mainCount(): number {
-    return this.#projection.main.length;
+    return this.#walk.length;
   }
 
   /** Whether a chunk id has been marked reviewed (U7 verdicts also count). */
@@ -134,13 +170,13 @@ export class ReaderController {
 
   /** Advance one chunk in the linear walk. */
   next(): void {
-    this.#index = nextIndex(this.#index, this.#projection.main.length);
+    this.#index = nextIndex(this.#index, this.#walk.length);
     this.render();
   }
 
   /** Go back one chunk in the linear walk. */
   prev(): void {
-    this.#index = prevIndex(this.#index, this.#projection.main.length);
+    this.#index = prevIndex(this.#index, this.#walk.length);
     this.render();
   }
 
@@ -150,19 +186,33 @@ export class ReaderController {
    * not in `main`). No-op when nothing unreviewed remains.
    */
   skipToNextImportant(): void {
-    this.#index = skipToImportantIndex(this.#projection.main, this.#index, (id) =>
-      this.#reviewed.has(id),
-    );
+    this.#index = skipToImportantIndex(this.#walk, this.#index, (id) => this.#reviewed.has(id));
     this.render();
   }
 
   /** Select a specific chunk by id (used by clicks / the U7 hook). */
   selectChunk(chunkId: string): void {
-    const idx = this.#projection.main.findIndex((e) => e.chunk.id === chunkId);
+    const idx = this.#walk.findIndex((e) => e.chunk.id === chunkId);
     if (idx >= 0) {
       this.#index = idx;
       this.render();
     }
+  }
+
+  // --- attention budget & safe stop (U9) ---------------------------------
+
+  /**
+   * Set (or clear) the attention budget and re-split the walk (U9, R8). Keeps the
+   * current chunk selected when it survives above the line; otherwise falls back
+   * to the first above-line chunk. Pass `undefined` to remove the safe stop.
+   */
+  setBudget(budget: Budget | undefined): void {
+    const currentId = this.currentChunkId;
+    this.#budget = budget;
+    this.#recomputeWalk();
+    const idx = currentId !== undefined ? this.#walk.findIndex((e) => e.chunk.id === currentId) : -1;
+    this.#index = idx >= 0 ? idx : this.#walk.length > 0 ? 0 : -1;
+    this.render();
   }
 
   // --- order toggle (R5) -------------------------------------------------
@@ -177,11 +227,12 @@ export class ReaderController {
     const currentId = this.currentChunkId;
     this.#order = this.#order === 'causal' ? 'commit' : 'causal';
     this.#projection = projectManifest(this.#manifest, this.#order);
+    this.#recomputeWalk();
     if (currentId !== undefined) {
-      const idx = this.#projection.main.findIndex((e) => e.chunk.id === currentId);
-      this.#index = idx >= 0 ? idx : clampIndex(this.#index, this.#projection.main.length);
+      const idx = this.#walk.findIndex((e) => e.chunk.id === currentId);
+      this.#index = idx >= 0 ? idx : clampIndex(this.#index, this.#walk.length);
     } else {
-      this.#index = this.#projection.main.length > 0 ? 0 : -1;
+      this.#index = this.#walk.length > 0 ? 0 : -1;
     }
     this.render();
   }
@@ -313,7 +364,12 @@ export class ReaderController {
       return;
     }
 
-    append(root, this.#renderCurrentChunk(doc), this.#renderNoiseSection(doc));
+    append(
+      root,
+      this.#renderCurrentChunk(doc),
+      this.#renderBelowLineSection(doc),
+      this.#renderNoiseSection(doc),
+    );
     container.appendChild(root);
     this.#focusCurrent();
   }
@@ -343,9 +399,7 @@ export class ReaderController {
   #renderToolbar(doc: Parameters<typeof makeEl>[0]): HTMLElement {
     const bar = makeEl(doc, 'nav', { className: 'prnr-toolbar', attrs: { part: 'toolbar' } });
     const progress =
-      this.#projection.main.length > 0
-        ? `${this.#index + 1} / ${this.#projection.main.length}`
-        : '0 / 0';
+      this.#walk.length > 0 ? `${this.#index + 1} / ${this.#walk.length}` : '0 / 0';
     append(
       bar,
       makeEl(doc, 'span', {
@@ -382,23 +436,22 @@ export class ReaderController {
   /** The current chunk card (or a "reviewed everything" note). */
   #renderCurrentChunk(doc: Parameters<typeof makeEl>[0]): HTMLElement {
     const wrap = makeEl(doc, 'div', { className: 'prnr-flow', attrs: { part: 'flow' } });
-    const entry = this.#projection.main[this.#index];
+    const entry = this.#walk[this.#index];
     if (!entry) {
-      // main is empty (all-noise PR) — nothing to walk.
-      append(
-        wrap,
-        makeEl(doc, 'p', {
-          text: 'No substantive chunks — everything here is mechanical (see noise below).',
-          className: 'prnr-flow-empty',
-        }),
-      );
+      // Nothing walkable: an all-noise PR, or a budget that put everything below
+      // the line. Either way, point the reviewer at where the content went.
+      const text =
+        this.#below.length > 0
+          ? 'Nothing above the safe stop — widen the attention budget to bring chunks above the line.'
+          : 'No substantive chunks — everything here is mechanical (see noise below).';
+      append(wrap, makeEl(doc, 'p', { text, className: 'prnr-flow-empty' }));
       return wrap;
     }
     const chunk = entry.chunk;
-    const why = buildWhy(chunk, this.#index + 1, this.#projection.main.length);
+    const why = buildWhy(chunk, this.#index + 1, this.#walk.length);
     const card = renderChunkCard(doc, chunk, {
       position: this.#index + 1,
-      total: this.#projection.main.length,
+      total: this.#walk.length,
       isCurrent: true,
       why,
     });
@@ -419,6 +472,49 @@ export class ReaderController {
     );
     append(wrap, card);
     return wrap;
+  }
+
+  /**
+   * The collapsed "below the safe stop" pile (U9, R8): the lower-consequence
+   * chunks the active budget pushed below the line. Distinct from noise — these
+   * are substantive, just deprioritized — so they render as their own expandable
+   * list, and the reviewer widens the budget to bring them back into the walk.
+   * Empty (and rendered as nothing) when no budget is set.
+   */
+  #renderBelowLineSection(doc: Parameters<typeof makeEl>[0]): HTMLElement {
+    const section = makeEl(doc, 'section', {
+      className: 'prnr-belowline-section',
+      attrs: { part: 'belowline-section' },
+    });
+    if (this.#below.length === 0) return section;
+
+    const details = makeEl(doc, 'details', {
+      className: 'prnr-belowline',
+      attrs: { part: 'belowline' },
+    });
+    append(
+      details,
+      makeEl(doc, 'summary', {
+        text: `Below the safe stop — ${this.#below.length} lower-consequence chunk${this.#below.length === 1 ? '' : 's'} (raise the budget to include them)`,
+        className: 'prnr-belowline-summary',
+        attrs: { part: 'belowline-summary', 'data-below': String(this.#below.length) },
+      }),
+    );
+    const list = makeEl(doc, 'ol', { className: 'prnr-belowline-list', attrs: { part: 'belowline-list' } });
+    for (const entry of this.#below) {
+      append(
+        list,
+        makeEl(doc, 'li', {
+          // Chunk title is PR-derived → textContent only (U6 XSS guarantee).
+          text: entry.chunk.title,
+          className: 'prnr-belowline-item',
+          attrs: { part: 'belowline-item', 'data-chunk-id': entry.chunk.id },
+        }),
+      );
+    }
+    append(details, list);
+    append(section, details);
+    return section;
   }
 
   /** The collapsed noise pile (R9), each node expandable to its reason. */

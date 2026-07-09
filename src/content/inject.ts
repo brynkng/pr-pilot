@@ -34,6 +34,7 @@ import { reconcileReviewState, type ReconcileResult } from '../storage/state.js'
 import {
   mountReader,
   mountVerdicts,
+  mountBudget,
   makeVerdictMessenger,
   renderRecap,
   type ReaderHandle,
@@ -159,11 +160,14 @@ export function renderManifest(
     if (recapPanel) container.appendChild(recapPanel);
   }
 
-  // Two sibling sub-containers so reader/verdict re-renders don't clobber each other.
+  // Sibling sub-containers so each panel's re-renders don't clobber the others.
+  const budgetHost = doc.createElement('div');
+  budgetHost.setAttribute('part', 'budget-host');
   const readerHost = doc.createElement('div');
   readerHost.setAttribute('part', 'reader-host');
   const verdictHost = doc.createElement('div');
   verdictHost.setAttribute('part', 'verdict-host');
+  container.appendChild(budgetHost);
   container.appendChild(readerHost);
   container.appendChild(verdictHost);
 
@@ -173,6 +177,16 @@ export function renderManifest(
   const verdicts = mountVerdicts(verdictHost, manifest, reader, messenger);
   // Keep the verdict panel in sync as the reader navigates (keyboard + mouse).
   attachVerdictSync(reader, () => verdicts.onReaderRender());
+
+  // Attention budget & safe stop (U9): the control drives the Reader, which does
+  // the actual collapse of below-the-line chunks. Re-sync the verdict panel too,
+  // since a budget change can move the current chunk.
+  mountBudget(budgetHost, manifest, {
+    onChange: (budget) => {
+      reader.setBudget(budget);
+      verdicts.onReaderRender();
+    },
+  });
 }
 
 /** Render a lightweight status line (loading / error) into the container. */

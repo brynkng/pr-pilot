@@ -25,3 +25,13 @@ export {
 } from './verdicts.js';
 export type { VerdictMessenger, ReaderHandle } from './verdicts.js';
 export { renderRecap, RECAP_PART } from './recap.js';
+export {
+  mountBudget,
+  planBudget,
+  budgetTargetCount,
+  BudgetController,
+  BUDGET_PANEL_PART,
+  SAFE_STOP_PART,
+  DEFAULT_MINUTES_PER_CHUNK,
+} from './budget.js';
+export type { Budget, BudgetPlan, BudgetedChunk, BudgetOptions } from './budget.js';
