@@ -311,9 +311,15 @@ const OVERLAY_CSS = `
 }
 @media (prefers-color-scheme: light) { .prnr-code { background: #f6f8fa; } }
 .prnr-code-text {
+  display: block;
   font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
-  font-size: 11.5px; line-height: 1.45; white-space: pre; tab-size: 2;
+  font-size: 11.5px; line-height: 1.45; tab-size: 2;
   color: #c9d1d9;
+  /* Wrap long changed lines instead of clipping them at the panel edge: the
+     panel is narrow, so per-line horizontal scrolling would be worse. Preserve
+     indentation (pre-wrap) and break over-long tokens so nothing spills out. */
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 @media (prefers-color-scheme: light) { .prnr-code-text { color: #1f2328; } }
 
