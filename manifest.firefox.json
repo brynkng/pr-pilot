@@ -5,6 +5,9 @@
   "description": "Turns a bare GitHub PR into a prioritized, navigable narrative computed entirely client-side.",
   "permissions": ["storage"],
   "host_permissions": ["https://github.com/*", "https://api.github.com/*"],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+  },
   "browser_specific_settings": {
     "gecko": {
       "id": "pr-narrative-reader@chartbeat.dev",

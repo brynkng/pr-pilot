@@ -22,7 +22,7 @@
  * cases + the common rules), not a line-for-line port.
  */
 
-import { parse, type SgNode } from '@ast-grep/wasm';
+import { parse, type SgNode } from './astgrep.js';
 import type { NoiseClassification, NoiseKind } from '../manifest-model/schema.js';
 import { detectLanguage, reconstructNewContent } from './segment.js';
 import type { AnalysisFile, SupportedLanguage } from './types.js';

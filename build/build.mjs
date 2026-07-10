@@ -90,6 +90,14 @@ await copyFile(
   resolve(offscreenDistDir, 'web-tree-sitter.wasm'),
 );
 
+// 3b. Copy the ast-grep core wasm next to the offscreen bundle. We instantiate it
+// manually at runtime (see src/analysis/astgrep.ts) because @ast-grep/wasm's own
+// entry — a wasm-bindgen "bundler"-target module — throws under esbuild.
+await copyFile(
+  resolve(projectRoot, 'node_modules/@ast-grep/wasm/wasm_bg.wasm'),
+  resolve(offscreenDistDir, 'wasm_bg.wasm'),
+);
+
 /**
  * `web-tree-sitter` ships a dual (Node + browser) bundle whose ESM entry
  * statically imports Node built-ins (`fs/promises`, `module`) for a code path
