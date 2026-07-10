@@ -189,6 +189,8 @@ export class BudgetController {
   readonly #planOptions: BudgetOptions;
   readonly #onChange: ((budget: Budget | undefined) => void) | undefined;
   #budget: Budget | undefined = undefined; // default: safe stop OFF (walk all)
+  /** Whether the mode controls are expanded (collapsed by default — one line). */
+  #expanded = false;
 
   constructor(container: ReaderContainer, manifest: NarrativeManifest, options: MountBudgetOptions = {}) {
     this.#container = container;
@@ -226,10 +228,29 @@ export class BudgetController {
     };
     container.replaceChildren();
     const panel = makeEl(doc, 'section', {
-      className: 'prnr-budget',
+      className: this.#expanded ? 'prnr-budget prnr-budget-expanded' : 'prnr-budget',
       attrs: { part: BUDGET_PANEL_PART, 'aria-label': 'Attention budget' },
     });
-    append(panel, this.#renderControl(doc), this.#renderSummary(doc));
+    // Compact bar (always present): label + a disclosure toggle showing the
+    // active mode + the one-line summary. The full mode controls unfold below
+    // only when expanded, so the budget costs a single line at rest.
+    const compact = makeEl(doc, 'div', { className: 'prnr-budget-bar' });
+    append(
+      compact,
+      makeEl(doc, 'span', { text: 'Attention budget', className: 'prnr-budget-label' }),
+      makeButton(doc, {
+        text: `${this.#activeModeLabel()} ${this.#expanded ? '▴' : '▾'}`,
+        action: 'budget-toggle',
+        className: this.#budget ? 'prnr-btn prnr-budget-active' : 'prnr-btn',
+        onClick: () => {
+          this.#expanded = !this.#expanded;
+          this.render();
+        },
+      }),
+      this.#renderSummary(doc),
+    );
+    append(panel, compact);
+    if (this.#expanded) append(panel, this.#renderControl(doc));
     container.appendChild(panel);
   }
 
@@ -238,13 +259,19 @@ export class BudgetController {
     return this.#budget?.kind ?? 'off';
   }
 
+  /** Human label for the active mode, shown on the compact disclosure toggle. */
+  #activeModeLabel(): string {
+    const active = this.#mode();
+    const base = BUDGET_MODES.find((m) => m.mode === active)?.label ?? 'All';
+    return this.#budget ? `${base}: ${this.#valueLabel()}` : base;
+  }
+
   /** Mode buttons + (when a bounded mode is active) a −/value/+ stepper. */
   #renderControl(doc: Parameters<typeof makeEl>[0]): El {
     const row = makeEl(doc, 'div', {
       className: 'prnr-budget-control',
       attrs: { part: 'budget-control', role: 'group', 'aria-label': 'Budget' },
     });
-    append(row, makeEl(doc, 'span', { text: 'Attention budget:', className: 'prnr-budget-label' }));
 
     const activeMode = this.#mode();
     for (const { mode, label } of BUDGET_MODES) {
@@ -281,10 +308,10 @@ export class BudgetController {
     const below = plan.total - plan.count;
     let text: string;
     if (this.#budget === undefined) {
-      text = `Showing all ${plan.total} chunk${plan.total === 1 ? '' : 's'} — no safe stop.`;
+      text = `all ${plan.total} chunk${plan.total === 1 ? '' : 's'}`;
     } else {
-      const cutoff = plan.cutoffScore !== undefined ? ` (score ≥ ${plan.cutoffScore})` : '';
-      text = `${plan.count} of ${plan.total} above the safe stop${cutoff}. ${below} below, collapsed.`;
+      const cutoff = plan.cutoffScore !== undefined ? ` · score ≥ ${plan.cutoffScore}` : '';
+      text = `${plan.count} of ${plan.total} above the line · ${below} below${cutoff}`;
     }
     return makeEl(doc, 'p', {
       text,

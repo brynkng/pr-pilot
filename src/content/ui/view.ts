@@ -115,34 +115,37 @@ export function signalKindChip(doc: MinimalDocument, kind: 'precise' | 'heuristi
 
 /**
  * Render the why-panel for a chunk (R11): its place in the sequence ("chunk N of
- * M"), aggregate score, provenance, and one row per ranking signal — each row
- * carrying the signal's precise/heuristic chip and its plain-text reason via
- * textContent (KTD3). When `why.structuralOnly` the heading frames the "why" as
- * structural, honestly (v1), without hardcoding it for the enriched case.
+ * M") and one row per ranking signal — each row carrying the signal's
+ * precise/heuristic chip and its plain-text reason via textContent (KTD3). When
+ * `why.structuralOnly` the heading frames the "why" as structural, honestly (v1),
+ * without hardcoding it for the enriched case.
+ *
+ * It renders as a collapsed `<details>` disclosure (default closed): the chunk's
+ * score and provenance are already surfaced in the card's meta line, so the "why"
+ * is secondary detail an engineer expands on demand rather than permanent chrome
+ * competing with the code. The heading is the `<summary>`, so its text — which
+ * tests assert on — is always present in the DOM regardless of open state.
  */
 export function renderWhyPanel(doc: MinimalDocument, why: WhyModel): El {
-  const panel = makeEl(doc, 'section', {
+  const panel = makeEl(doc, 'details', {
     className: 'prnr-why',
     attrs: { part: 'why-panel' },
   });
 
-  const heading = makeEl(doc, 'h3', {
+  const heading = makeEl(doc, 'summary', {
     text: why.structuralOnly ? 'Why this ranks here (structural)' : 'Why this ranks here',
     className: 'prnr-why-heading',
   });
   append(panel, heading);
 
-  // Place-in-sequence line: "Chunk N of M" (+ score when the ranker set one).
-  const place =
-    why.score !== undefined
-      ? `Chunk ${why.position} of ${why.total} · score ${why.score}`
-      : `Chunk ${why.position} of ${why.total}`;
+  // Place-in-sequence line: "Chunk N of M". (Score + provenance live in the
+  // card's meta line now, so they are not repeated here — one source each.)
+  const place = `Chunk ${why.position} of ${why.total}`;
   append(
     panel,
     append(
       makeEl(doc, 'p', { className: 'prnr-why-place' }),
       makeEl(doc, 'span', { text: place, className: 'prnr-why-place-text' }),
-      provenanceBadge(doc, why.provenance),
     ),
   );
 
@@ -268,7 +271,14 @@ export function decisionSection(doc: MinimalDocument, decision: DecisionNode | u
 export function renderChunkCard(
   doc: MinimalDocument,
   chunk: Chunk,
-  opts: { position: number; total: number; isCurrent: boolean; why: WhyModel },
+  opts: {
+    position: number;
+    total: number;
+    isCurrent: boolean;
+    why: WhyModel;
+    /** Re-point the GitHub diff at this chunk (wired by the controller). */
+    onReveal?: () => void;
+  },
 ): El {
   const card = makeEl(doc, 'article', {
     className: opts.isCurrent ? 'prnr-chunk prnr-chunk-current' : 'prnr-chunk',
@@ -282,26 +292,47 @@ export function renderChunkCard(
   });
   if (opts.isCurrent) card.setAttribute(CURRENT_CHUNK_ATTR, 'true');
 
-  // Header: title + provenance badge.
+  // Meta line (above the title): the ONE place provenance + score are stated, so
+  // the title reads clean and the "why" panel need not repeat them. Score is
+  // omitted when the ranker set none.
+  const meta = makeEl(doc, 'div', { className: 'prnr-chunk-meta', attrs: { part: 'chunk-meta' } });
+  append(meta, provenanceBadge(doc, chunk.provenance));
+  if (chunk.score !== undefined) {
+    append(meta, makeEl(doc, 'span', { text: `score ${chunk.score}`, className: 'prnr-chunk-score' }));
+  }
+  append(card, meta);
+
+  // Header: title only (provenance moved to the meta line above).
   const header = makeEl(doc, 'header', { className: 'prnr-chunk-header' });
-  append(
-    header,
-    makeEl(doc, 'h2', { text: chunk.title, className: 'prnr-chunk-title' }),
-    provenanceBadge(doc, chunk.provenance),
-  );
+  append(header, makeEl(doc, 'h2', { text: chunk.title, className: 'prnr-chunk-title' }));
   append(card, header);
 
-  // Path line (+ rename arrow when previousPath present). Both via textContent.
+  // Path line (+ rename arrow when previousPath present) + a "reveal on GitHub"
+  // affordance. All PR text via textContent; the reveal button carries no PR
+  // content and simply re-points the diff at this chunk (scroll + spotlight).
   const pathLine = makeEl(doc, 'p', { className: 'prnr-chunk-path', attrs: { part: 'chunk-path' } });
+  const pathText = makeEl(doc, 'span', { className: 'prnr-path-text' });
   if (chunk.previousPath !== undefined) {
     append(
-      pathLine,
+      pathText,
       makeEl(doc, 'span', { text: chunk.previousPath, className: 'prnr-path-prev' }),
       makeEl(doc, 'span', { text: ' → ', className: 'prnr-path-arrow' }),
       makeEl(doc, 'span', { text: chunk.path, className: 'prnr-path-cur' }),
     );
   } else {
-    append(pathLine, makeEl(doc, 'span', { text: chunk.path, className: 'prnr-path-cur' }));
+    append(pathText, makeEl(doc, 'span', { text: chunk.path, className: 'prnr-path-cur' }));
+  }
+  append(pathLine, pathText);
+  if (opts.onReveal) {
+    append(
+      pathLine,
+      makeButton(doc, {
+        text: '↗ reveal',
+        action: 'reveal',
+        className: 'prnr-reveal',
+        onClick: opts.onReveal,
+      }),
+    );
   }
   append(card, pathLine);
 
@@ -381,9 +412,7 @@ export function renderNoiseNode(
 
 /** Labels for the order toggle button, per mode (R5). */
 export function orderToggleLabel(mode: OrderMode): string {
-  return mode === 'causal'
-    ? 'Order: Causal (why) — switch to Commit'
-    : 'Order: Commit (when) — switch to Causal';
+  return mode === 'causal' ? 'Order: Causal ⇄' : 'Order: Commit ⇄';
 }
 
 /**

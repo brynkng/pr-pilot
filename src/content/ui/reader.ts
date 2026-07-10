@@ -374,10 +374,11 @@ export class ReaderController {
     this.#focusCurrent();
   }
 
-  /** Title + PR identity + keyboard help line. */
+  /** Compact PR identity line (the panel bar already titles the tool). */
   #renderHeader(doc: Parameters<typeof makeEl>[0]): HTMLElement {
     const header = makeEl(doc, 'header', { className: 'prnr-header', attrs: { part: 'header' } });
-    append(header, makeEl(doc, 'h1', { text: 'PR Narrative Reader', className: 'prnr-title' }));
+    // h1 kept as the landmark heading (visually hidden — the panel bar shows it).
+    append(header, makeEl(doc, 'h1', { text: 'PR Pilot', className: 'prnr-title' }));
     // PR identity — owner/repo/#number are GitHub-derived; textContent-safe.
     const pr = this.#manifest.pr;
     append(
@@ -388,32 +389,46 @@ export class ReaderController {
         attrs: { part: 'pr-ref' },
       }),
     );
-    append(
-      header,
-      makeEl(doc, 'p', { text: KEYBOARD_HELP, className: 'prnr-help', attrs: { part: 'help' } }),
-    );
     return header;
   }
 
-  /** Navigation + order + noise controls (each mirrors a key binding). */
+  /**
+   * The command bar: a compact, sticky two-row control cluster (each control
+   * mirrors a key binding). Row 1 is the primary walk — Prev · position · Next
+   * (primary) · Skip; row 2 is secondary — order, noise, and a collapsible key
+   * reference. Keeping the walk controls tight and at the top means the current
+   * chunk + its code sit as high in the panel as possible, which is what matters
+   * when the panel is docked beside the GitHub diff.
+   */
   #renderToolbar(doc: Parameters<typeof makeEl>[0]): HTMLElement {
     const bar = makeEl(doc, 'nav', { className: 'prnr-toolbar', attrs: { part: 'toolbar' } });
+
+    // Row 1 — the primary linear walk. Position is the hero orientation.
+    const primary = makeEl(doc, 'div', { className: 'prnr-cmd-row prnr-cmd-primary' });
     const progress =
       this.#walk.length > 0 ? `${this.#index + 1} / ${this.#walk.length}` : '0 / 0';
     append(
-      bar,
+      primary,
+      makeButton(doc, { text: '◀ Prev', action: 'prev', className: 'prnr-btn prnr-btn-nav', onClick: () => this.prev() }),
       makeEl(doc, 'span', {
         text: progress,
         className: 'prnr-progress',
-        attrs: { part: 'progress' },
+        attrs: { part: 'progress', 'aria-label': 'Position in walk' },
       }),
-      makeButton(doc, { text: '‹ Prev (k)', action: 'prev', onClick: () => this.prev() }),
-      makeButton(doc, { text: 'Next (j) ›', action: 'next', onClick: () => this.next() }),
+      makeButton(doc, { text: 'Next ▶', action: 'next', className: 'prnr-btn prnr-btn-nav prnr-btn-submit', onClick: () => this.next() }),
       makeButton(doc, {
-        text: 'Skip to important (n)',
+        text: '⏭ Important',
         action: 'skip',
+        className: 'prnr-btn prnr-btn-skip',
         onClick: () => this.skipToNextImportant(),
       }),
+    );
+    append(bar, primary);
+
+    // Row 2 — secondary controls: order, noise, and the key reference.
+    const secondary = makeEl(doc, 'div', { className: 'prnr-cmd-row prnr-cmd-secondary' });
+    append(
+      secondary,
       makeButton(doc, {
         text: orderToggleLabel(this.#order),
         action: 'toggle-order',
@@ -422,14 +437,24 @@ export class ReaderController {
     );
     if (this.#projection.noise.length > 0) {
       append(
-        bar,
+        secondary,
         makeButton(doc, {
-          text: `Toggle noise (e) [${this.#projection.noise.length}]`,
+          text: `Noise (e) · ${this.#projection.noise.length}`,
           action: 'toggle-noise',
           onClick: () => this.toggleAllNoise(),
         }),
       );
     }
+    // Keyboard reference, collapsed by default — reference material, not chrome.
+    const keys = makeEl(doc, 'details', { className: 'prnr-keys', attrs: { part: 'keys' } });
+    append(
+      keys,
+      makeEl(doc, 'summary', { text: '⌨ Keys', className: 'prnr-keys-summary' }),
+      makeEl(doc, 'p', { text: KEYBOARD_HELP, className: 'prnr-help', attrs: { part: 'help' } }),
+    );
+    append(secondary, keys);
+    append(bar, secondary);
+
     return bar;
   }
 
@@ -454,6 +479,10 @@ export class ReaderController {
       total: this.#walk.length,
       isCurrent: true,
       why,
+      // Re-selecting the current chunk re-runs the page-driver sync (wrapped by
+      // attachVerdictSync in the content script), scrolling GitHub back to this
+      // chunk's code — the manual counterpart to auto-reveal on navigation.
+      onReveal: () => this.selectChunk(chunk.id),
     });
     // Reviewed marker line — reflects state; the U7 verdict controls mount here.
     const reviewed = this.#reviewed.has(chunk.id);

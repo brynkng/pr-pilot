@@ -128,6 +128,7 @@ const OVERLAY_CSS = `
 
 /* ---- Theme tokens (light default; dark override below) ------------------ */
 .prnr-panel {
+  --prnr-panel-bg: #ffffff;
   --prnr-muted: #59636e;
   --prnr-border: rgba(31,35,40,0.15);
   --prnr-subtle: #f6f8fa;
@@ -141,6 +142,7 @@ const OVERLAY_CSS = `
 }
 @media (prefers-color-scheme: dark) {
   .prnr-panel {
+    --prnr-panel-bg: #0d1117;
     --prnr-muted: #8b949e;
     --prnr-border: rgba(240,246,252,0.15);
     --prnr-subtle: #161b22;
@@ -171,16 +173,29 @@ const OVERLAY_CSS = `
 .prnr-empty, .prnr-flow-empty { color: var(--prnr-muted); font-size: 13px; }
 
 /* ---- Header ------------------------------------------------------------- */
-.prnr-header { display: flex; flex-direction: column; gap: 4px; }
+.prnr-header { display: flex; align-items: baseline; gap: 6px; }
 .prnr-title { display: none; } /* the panel bar already titles the tool */
-.prnr-pr { font-size: 12px; font-weight: 600; }
-.prnr-help { font-size: 11px; color: var(--prnr-muted); line-height: 1.4; }
+.prnr-pr {
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 11px; font-weight: 600; color: var(--prnr-muted);
+}
 
-/* ---- Toolbar + buttons -------------------------------------------------- */
-.prnr-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+/* ---- Command bar (sticky) ----------------------------------------------
+   The primary walk controls stay pinned to the top of the scroll area so the
+   engineer can advance/skip without scrolling back up while reading code. */
+.prnr-toolbar {
+  position: sticky; top: -12px; z-index: 3;
+  display: flex; flex-direction: column; gap: 6px;
+  margin: 0 -12px 2px; padding: 8px 12px;
+  background: var(--prnr-panel-bg); border-bottom: 1px solid var(--prnr-border);
+}
+.prnr-cmd-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.prnr-cmd-primary { gap: 6px; }
+.prnr-cmd-secondary { gap: 6px; }
 .prnr-progress {
-  font-size: 12px; font-weight: 600; color: var(--prnr-muted);
-  font-variant-numeric: tabular-nums; margin-right: 2px;
+  font-size: 14px; font-weight: 700; color: inherit;
+  font-variant-numeric: tabular-nums; text-align: center;
+  flex: 1 1 auto; letter-spacing: 0.01em;
 }
 .prnr-btn {
   font: inherit; font-size: 12px; line-height: 1.4; cursor: pointer;
@@ -189,10 +204,28 @@ const OVERLAY_CSS = `
   white-space: nowrap;
 }
 .prnr-btn:hover { border-color: var(--prnr-muted); }
+.prnr-cmd-primary .prnr-btn-nav { padding: 4px 12px; font-weight: 600; }
+.prnr-btn-skip { color: var(--prnr-accent); }
+.prnr-btn-skip:hover { border-color: var(--prnr-accent); }
+.prnr-cmd-secondary .prnr-btn { font-size: 11px; padding: 2px 8px; color: var(--prnr-muted); }
 .prnr-btn-submit {
   background: var(--prnr-accent); color: #fff; border-color: transparent; font-weight: 600;
 }
 .prnr-btn-submit:hover { filter: brightness(1.05); border-color: transparent; }
+
+/* Keyboard reference — a compact disclosure, closed by default. */
+.prnr-keys { margin-left: auto; }
+.prnr-keys-summary {
+  cursor: pointer; font-size: 11px; color: var(--prnr-muted);
+  list-style: none; padding: 2px 6px; border-radius: 6px; white-space: nowrap;
+}
+.prnr-keys-summary::-webkit-details-marker { display: none; }
+.prnr-keys-summary:hover { background: var(--prnr-subtle); }
+.prnr-keys[open] .prnr-keys-summary { color: inherit; }
+.prnr-help {
+  font-size: 11px; color: var(--prnr-muted); line-height: 1.5;
+  flex-basis: 100%; margin-top: 4px;
+}
 
 /* ---- Badges + kind chips ------------------------------------------------ */
 .prnr-badge {
@@ -219,13 +252,30 @@ const OVERLAY_CSS = `
   border-color: var(--prnr-accent); background: var(--prnr-accent-soft);
   box-shadow: 0 0 0 1px var(--prnr-accent);
 }
-.prnr-chunk-header { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
-.prnr-chunk-title { font-size: 14px; font-weight: 600; word-break: break-word; }
+/* Meta line: the single place score + provenance are stated, above the title. */
+.prnr-chunk-meta { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+.prnr-chunk-score {
+  font-size: 11px; color: var(--prnr-muted); font-variant-numeric: tabular-nums;
+}
+.prnr-chunk-header { display: flex; align-items: baseline; gap: 8px; }
+.prnr-chunk-title { font-size: 15px; font-weight: 700; word-break: break-word; line-height: 1.3; }
 .prnr-chunk-path {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+  margin-top: 3px;
+}
+.prnr-path-text {
   font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
-  font-size: 11px; color: var(--prnr-muted); margin-top: 2px; word-break: break-all;
+  font-size: 11px; color: var(--prnr-muted); word-break: break-all; min-width: 0;
 }
 .prnr-path-arrow { color: var(--prnr-muted); }
+/* "Reveal on GitHub" — a quiet link-style affordance; the primary reveal is
+   automatic on navigation, this re-points the diff after the user scrolls away. */
+.prnr-reveal {
+  flex: 0 0 auto; font: inherit; font-size: 11px; cursor: pointer;
+  background: transparent; color: var(--prnr-accent);
+  border: 1px solid transparent; border-radius: 6px; padding: 2px 6px; white-space: nowrap;
+}
+.prnr-reveal:hover { background: var(--prnr-accent-soft); }
 .prnr-chunk-summary { font-size: 12px; margin-top: 6px; }
 .prnr-code {
   margin: 10px 0 0; padding: 8px 10px; border-radius: 6px;
@@ -271,15 +321,22 @@ const OVERLAY_CSS = `
   .prnr-code-text .hljs-name, .prnr-code-text .hljs-property { color: #116329; }
 }
 
-/* ---- Why panel ---------------------------------------------------------- */
+/* ---- Why panel (collapsible disclosure) --------------------------------- */
 .prnr-why { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--prnr-border); }
 .prnr-why-heading {
+  cursor: pointer; list-style: none;
   font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em;
-  color: var(--prnr-muted); margin-bottom: 6px;
+  color: var(--prnr-muted); display: flex; align-items: center; gap: 6px;
 }
+.prnr-why-heading::-webkit-details-marker { display: none; }
+.prnr-why-heading::before {
+  content: "▸"; font-size: 9px; transition: transform 0.15s ease; display: inline-block;
+}
+.prnr-why[open] .prnr-why-heading::before { transform: rotate(90deg); }
+.prnr-why-heading:hover { color: inherit; }
 .prnr-why-place {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-  font-size: 12px; color: var(--prnr-muted); margin-bottom: 8px;
+  font-size: 12px; color: var(--prnr-muted); margin: 8px 0;
   font-variant-numeric: tabular-nums;
 }
 .prnr-why-list { display: flex; flex-direction: column; gap: 6px; }
@@ -315,11 +372,17 @@ const OVERLAY_CSS = `
 .prnr-belowline-list { display: flex; flex-direction: column; gap: 4px; padding: 4px 0 0 12px; }
 .prnr-belowline-item { font-size: 12px; }
 
-/* ---- Budget control ----------------------------------------------------- */
-.prnr-budget { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; }
-.prnr-budget-label { color: var(--prnr-muted); }
-.prnr-budget-summary { color: var(--prnr-muted); font-variant-numeric: tabular-nums; }
-.prnr-budget-active .prnr-budget-value { font-weight: 600; color: var(--prnr-accent); }
+/* ---- Budget control (compact one-line bar, expands on demand) ----------- */
+.prnr-budget { font-size: 12px; margin-bottom: 8px; }
+.prnr-budget-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.prnr-budget-label { color: var(--prnr-muted); font-size: 11px; }
+.prnr-budget-summary { color: var(--prnr-muted); font-variant-numeric: tabular-nums; font-size: 11px; }
+.prnr-budget-control {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--prnr-border);
+}
+.prnr-budget-active { color: var(--prnr-accent); border-color: var(--prnr-accent); font-weight: 600; }
+.prnr-budget-value { font-weight: 600; font-variant-numeric: tabular-nums; }
 
 /* ---- Verdicts ----------------------------------------------------------- */
 .prnr-verdicts { margin-top: 6px; }
@@ -583,7 +646,7 @@ function buildBar(
   win: (Window & typeof globalThis) | undefined,
 ): El {
   const bar = makeEl(doc, 'div', { className: 'prnr-panel-bar', attrs: { part: 'panel-bar' } });
-  append(bar, makeEl(doc, 'span', { text: 'PR Narrative Reader', className: 'prnr-panel-title' }));
+  append(bar, makeEl(doc, 'span', { text: 'PR Pilot', className: 'prnr-panel-title' }));
 
   const controls = makeEl(doc, 'div', {
     className: 'prnr-panel-controls',
