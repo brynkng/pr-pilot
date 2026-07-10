@@ -9,7 +9,7 @@
  * Uses a dependency-free DOM stub (`_dom.ts`) + a mocked SW messenger — the plan
  * calls for a chrome/browser mock, not a real DOM engine.
  */
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 // The real webextension-polyfill throws at import unless chrome.runtime.id is
 // set; mock it (inject tests always inject their own messenger, so the mock's
 // runtime.sendMessage is never exercised here).
@@ -29,6 +29,8 @@ import {
 import type { GetManifestResponse, GetReviewStateResponse } from '../../src/background/messages.js';
 import type { NarrativeManifest } from '../../src/manifest-model/schema.js';
 import { VERDICT_PANEL_PART, type VerdictMessenger } from '../../src/content/ui/verdicts.js';
+import { AUTO_OPEN_ENABLED_STORAGE_KEY } from '../../src/config.js';
+import { FakeStorageArea, installChromeStorage, uninstallChrome } from '../background/github/helpers.js';
 import { FakeDocument, FakeWindow, type FakeElement, type FakeShadowRoot } from './_dom.js';
 import { findByAttr } from './ui/_render.js';
 
@@ -165,6 +167,23 @@ describe('renderManifest (U6 Reader UI seam)', () => {
     // And the reader is still present (its header text renders).
     expect(root.collectText()).toContain('Your verdict for this chunk');
     expect(root.collectText()).toContain('PR Pilot');
+  });
+
+  it('mounts a hidden "Files changed" CTA with a navigate button', () => {
+    const doc = new FakeDocument();
+    const host = doc.createElement('div');
+    const root = host.attachShadow({ mode: 'open' }) as unknown as FakeShadowRoot;
+
+    renderManifest(root as unknown as ShadowRoot, manifest());
+    // The CTA banner is present but hidden until the page-driver reports the
+    // reviewer is off a diff view (the sync only runs with a real window/driver).
+    const cta = findByAttr(root as unknown as FakeElement, 'part', 'files-cta');
+    expect(cta).toHaveLength(1);
+    expect(cta[0]!.getAttribute('hidden')).not.toBeNull();
+    // It carries a button that navigates to the PR's Files changed view.
+    const btn = findByAttr(root as unknown as FakeElement, 'data-action', 'goto-files');
+    expect(btn).toHaveLength(1);
+    expect(btn[0]!.collectText()).toContain('Files changed');
   });
 });
 
@@ -357,6 +376,67 @@ describe('mountOverlay (content↔SW round-trip)', () => {
     const root = doc.getElementById(OVERLAY_HOST_ID)?.shadowRoot;
     expect(root?.collectText()).toContain("isn't installed");
     expect(findByAttr(root as unknown as FakeElement, 'part', 'install-link').length).toBe(0);
+  });
+});
+
+describe('mountOverlay (auto-open preference gating)', () => {
+  afterEach(() => uninstallChrome());
+
+  /** Install a chrome.storage.local with the auto-open pref set to `enabled`. */
+  async function withAutoOpen(enabled: boolean): Promise<void> {
+    const area = new FakeStorageArea();
+    await area.set({ [AUTO_OPEN_ENABLED_STORAGE_KEY]: enabled });
+    installChromeStorage(area);
+  }
+
+  it('does not auto-mount when auto-open is off (no host, no SW call)', async () => {
+    await withAutoOpen(false);
+    const doc = new FakeDocument();
+    const messenger = okMessenger();
+    const mounted = await mountOverlay(
+      { location: { pathname: PR_PATH } as Location, document: doc as unknown as Document },
+      messenger,
+    );
+    expect(mounted).toBe(false);
+    expect(messenger.calls).toBe(0);
+    expect(doc.getElementById(OVERLAY_HOST_ID)).toBeFalsy();
+  });
+
+  it('force-mounts despite auto-open being off (popup "Open on this PR")', async () => {
+    await withAutoOpen(false);
+    const doc = new FakeDocument();
+    const messenger = okMessenger();
+    const mounted = await mountOverlay(
+      { location: { pathname: '/octocat/hello-world/pull/77' } as Location, document: doc as unknown as Document },
+      messenger,
+      undefined,
+      { force: true },
+    );
+    expect(mounted).toBe(true);
+    expect(messenger.calls).toBe(1);
+    expect(doc.getElementById(OVERLAY_HOST_ID)).toBeTruthy();
+  });
+
+  it('remembers a force-opened PR so a later auto-trigger mounts even with auto-open off', async () => {
+    await withAutoOpen(false);
+    const loc = { pathname: '/octocat/hello-world/pull/88' } as Location;
+    // Explicit force open (e.g. from the popup).
+    await mountOverlay(
+      { location: loc, document: new FakeDocument() as unknown as Document },
+      okMessenger(),
+      undefined,
+      { force: true },
+    );
+    // A subsequent plain auto-trigger for the SAME PR (fresh document, e.g. after
+    // a Turbo nav to Files changed) mounts because the PR was force-opened.
+    const doc2 = new FakeDocument();
+    const m2 = okMessenger();
+    const mounted = await mountOverlay(
+      { location: loc, document: doc2 as unknown as Document },
+      m2,
+    );
+    expect(mounted).toBe(true);
+    expect(m2.calls).toBe(1);
   });
 });
 

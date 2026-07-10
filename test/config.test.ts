@@ -20,6 +20,9 @@ import {
   HISTORY_SIGNALS_ENABLED_STORAGE_KEY,
   loadHistorySignalsEnabled,
   saveHistorySignalsEnabled,
+  AUTO_OPEN_ENABLED_STORAGE_KEY,
+  loadAutoOpenEnabled,
+  saveAutoOpenEnabled,
 } from '../src/config.js';
 
 /** A tiny in-memory storage area satisfying the config storage surface. */
@@ -112,6 +115,33 @@ describe('saveAppSlugOverride', () => {
     expect(
       (await storage.get(APP_SLUG_OVERRIDE_STORAGE_KEY))[APP_SLUG_OVERRIDE_STORAGE_KEY],
     ).toBeUndefined();
+  });
+});
+
+describe('auto-open preference', () => {
+  it('defaults to ON when unset or storage is unreadable', async () => {
+    expect(await loadAutoOpenEnabled(new MemStorage())).toBe(true);
+    const throwing = {
+      get: async (): Promise<Record<string, unknown>> => {
+        throw new Error('storage unavailable');
+      },
+    };
+    expect(await loadAutoOpenEnabled(throwing)).toBe(true);
+  });
+
+  it('round-trips a disabled preference', async () => {
+    const storage = new MemStorage();
+    await saveAutoOpenEnabled(false, storage);
+    expect(
+      (await storage.get(AUTO_OPEN_ENABLED_STORAGE_KEY))[AUTO_OPEN_ENABLED_STORAGE_KEY],
+    ).toBe(false);
+    expect(await loadAutoOpenEnabled(storage)).toBe(false);
+  });
+
+  it('ignores a non-boolean stored value', async () => {
+    const storage = new MemStorage();
+    await storage.set({ [AUTO_OPEN_ENABLED_STORAGE_KEY]: 'nope' });
+    expect(await loadAutoOpenEnabled(storage)).toBe(true);
   });
 });
 
