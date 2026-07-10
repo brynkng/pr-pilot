@@ -99,16 +99,27 @@ function delay(win: Window, ms: number): Promise<void> {
 }
 
 /**
- * Find the NEW-side line-number cell for `line` within a rendered file container.
- * Prefers the explicit new-side class; falls back to any matching line-number
- * cell. Returns undefined when the row isn't rendered (virtualized off-screen).
+ * Find the NEW-side line-number cell for `line` belonging to file `hex`.
+ *
+ * On the current `/changes` view a file's rows are NOT reliably inside its
+ * `#diff-<hex>` container (that element can be a header-only skeleton, and
+ * unrendered files even carry duplicate-id regions), but every new-side cell
+ * carries `data-grid-cell-id="diff-<hex>…"`, so we scope by that prefix across
+ * the whole document. Falls back to the classic within-container lookup for the
+ * older `/files` view (no `data-grid-cell-id`). Returns undefined when the row
+ * isn't rendered (virtualized off-screen).
  */
-function findLineRow(fileEl: Element, line: number): Element | undefined {
-  const q = (sel: string): Element | null =>
+function findLineRow(doc: Document, fileEl: Element, hex: string, line: number): Element | undefined {
+  const docQ = (sel: string): Element | null =>
+    (doc as { querySelector?: (s: string) => Element | null }).querySelector?.(sel) ?? null;
+  const fileQ = (sel: string): Element | null =>
     (fileEl as { querySelector?: (s: string) => Element | null }).querySelector?.(sel) ?? null;
   const cell =
-    q(`.new-diff-line-number[data-line-number="${line}"]`) ??
-    q(`[data-line-number="${line}"]`);
+    docQ(
+      `.new-diff-line-number[data-line-number="${line}"][data-grid-cell-id^="diff-${hex}"]`,
+    ) ??
+    fileQ(`.new-diff-line-number[data-line-number="${line}"]`) ??
+    fileQ(`[data-line-number="${line}"]`);
   if (!cell) return undefined;
   const row = (cell as { closest?: (s: string) => Element | null }).closest?.('tr');
   return row ?? cell;
@@ -205,20 +216,31 @@ export function createPageDriver(
   let spotlightEnabled = opts.spotlight !== false;
   // Spotlight bookkeeping so we can undo exactly what we set on the next reveal.
   let dimmedFiles: Element[] = [];
-  let dimRowsFile: Element | undefined;
+  // The focused file's row container(s) — plural because an unrendered file can
+  // carry duplicate `#diff-<hex>` regions and we can't yet tell which fills.
+  let dimRowsFiles: Element[] = [];
   let focusRows: Element[] = [];
+  // Rows already marked focus, so the re-scan on each render pass is idempotent.
+  let focusSeen = new Set<Element>();
+  // Watches the diff for rows GitHub renders lazily (each file's diff renders
+  // on demand, well after reveal runs), so the focus range fills in as they
+  // appear rather than freezing at whatever was rendered up front.
+  let rowObserver: { disconnect(): void } | undefined;
   // While a spotlight is active, a capture-phase click on any grayed region
   // dismisses it (clicking the bright focus lines does not).
   let dismissHandler: ((e: Event) => void) | undefined;
 
   /** Remove the spotlight (dim + focus-row marks) applied by a prior reveal. */
   function clearSpotlight(): void {
+    rowObserver?.disconnect();
+    rowObserver = undefined;
     for (const f of dimmedFiles) f.classList?.remove(DIM_CLASS);
     dimmedFiles = [];
-    dimRowsFile?.classList?.remove(DIM_ROWS_CLASS);
-    dimRowsFile = undefined;
+    for (const f of dimRowsFiles) f.classList?.remove(DIM_ROWS_CLASS);
+    dimRowsFiles = [];
     for (const r of focusRows) r.classList?.remove(FOCUS_LINE_CLASS);
     focusRows = [];
+    focusSeen = new Set<Element>();
     if (dismissHandler) {
       (doc as { removeEventListener?: (t: string, h: (e: Event) => void, c: boolean) => void })
         .removeEventListener?.('click', dismissHandler, true);
@@ -232,43 +254,131 @@ export function createPageDriver(
     clearSpotlight();
   }
 
+  /** All row containers for file `hex` (plural: duplicate-id regions can exist). */
+  function fileRegions(hex: string): Element[] {
+    const qsa = (doc as { querySelectorAll?: (s: string) => ArrayLike<Element> }).querySelectorAll;
+    if (typeof qsa === 'function') return Array.from(qsa.call(doc, `[id="diff-${hex}"]`));
+    const el = doc.getElementById?.(`diff-${hex}`);
+    return el ? [el] : [];
+  }
+
+  /**
+   * The NEW-side line-number cells belonging to file `hex`, across the whole
+   * document. Prefers the `/changes` view's global `data-grid-cell-id` scoping
+   * (rows aren't reliably inside `#diff-<hex>` there), and falls back to cells
+   * within the file's own container(s) for the classic `/files` view. Never
+   * mixes in bare `[data-line-number]` cells globally — old-side numbers are
+   * old-file lines and would match wrong rows across files.
+   */
+  function newSideCellsForFile(hex: string): Element[] {
+    const docQsa = (doc as { querySelectorAll?: (s: string) => ArrayLike<Element> }).querySelectorAll;
+    if (typeof docQsa === 'function') {
+      const scoped = Array.from(
+        docQsa.call(doc, `.new-diff-line-number[data-line-number][data-grid-cell-id^="diff-${hex}"]`),
+      );
+      if (scoped.length > 0) return scoped;
+    }
+    const cells: Element[] = [];
+    for (const region of fileRegions(hex)) {
+      const rQsa = (region as { querySelectorAll?: (s: string) => ArrayLike<Element> })
+        .querySelectorAll;
+      if (typeof rQsa !== 'function') continue;
+      let found = Array.from(rQsa.call(region, '.new-diff-line-number[data-line-number]'));
+      if (found.length === 0) found = Array.from(rQsa.call(region, '[data-line-number]'));
+      cells.push(...found);
+    }
+    return cells;
+  }
+
+  /**
+   * Mark every currently-rendered NEW-side row of file `hex` whose line falls in
+   * `[startLine, endLine]` as focus (bright), skipping rows already marked.
+   * Idempotent and re-runnable: called once up front and again from the row
+   * observer as GitHub renders the file's rows (they load lazily, after reveal),
+   * so scrolling into the range keeps lighting up rows instead of leaving them
+   * dimmed.
+   */
+  function markFocusRows(hex: string, startLine: number, endLine: number): void {
+    if (focusRows.length >= MAX_FOCUS_ROWS) return;
+    for (const cell of newSideCellsForFile(hex)) {
+      if (focusRows.length >= MAX_FOCUS_ROWS) break;
+      const raw = (cell as { getAttribute?: (n: string) => string | null }).getAttribute?.(
+        'data-line-number',
+      );
+      const ln = raw != null ? Number(raw) : NaN;
+      if (!Number.isFinite(ln) || ln < startLine || ln > endLine) continue;
+      const row = (cell as { closest?: (s: string) => Element | null }).closest?.('tr');
+      if (row && !focusSeen.has(row)) {
+        row.classList?.add(FOCUS_LINE_CLASS);
+        focusRows.push(row);
+        focusSeen.add(row);
+      }
+    }
+  }
+
+  /** Dim file `hex`'s row container(s) so their non-focus rows gray out. */
+  function dimCurrentFileRows(hex: string): void {
+    for (const region of fileRegions(hex)) {
+      if (dimRowsFiles.includes(region)) continue;
+      region.classList?.add(DIM_ROWS_CLASS);
+      dimRowsFiles.push(region);
+    }
+  }
+
   /**
    * Gray out everything except the chunk's line range: dim sibling file
    * containers, dim the current file's non-focus rows, and mark the range's
-   * (currently-rendered) rows as focus. CSS-only opacity, so rows that render
-   * later while scrolling inherit the dim automatically.
+   * rows as focus. The dim is a CSS class on the file's row container(s), so
+   * rows that render later inherit it automatically; a MutationObserver on a
+   * stable diff ancestor re-marks the focus range (and re-dims freshly-appearing
+   * regions) as GitHub renders the file's rows on demand.
    */
-  function applySpotlight(fileEl: Element, startLine: number, endLine: number): void {
+  function applySpotlight(hex: string, startLine: number, endLine: number): void {
     clearSpotlight();
     const qsa = (doc as { querySelectorAll?: (s: string) => ArrayLike<Element> }).querySelectorAll;
     if (typeof qsa !== 'function') return;
+    const selfId = `diff-${hex}`;
 
     // Dim OTHER file containers (skipped on very large diffs to stay cheap).
     const files = Array.from(qsa.call(doc, '[id^="diff-"]')).filter((e) => FILE_ID_RE.test(e.id));
     if (files.length <= MAX_DIM_FILES) {
       for (const f of files) {
-        if (f.id !== fileEl.id) {
+        if (f.id !== selfId) {
           f.classList?.add(DIM_CLASS);
           dimmedFiles.push(f);
         }
       }
     }
 
-    // Dim the current file's non-focus rows, then mark the focus range.
-    fileEl.classList?.add(DIM_ROWS_CLASS);
-    dimRowsFile = fileEl;
-    const fileQsa = (fileEl as { querySelector?: (s: string) => Element | null }).querySelector;
-    if (typeof fileQsa !== 'function') return;
-    let marked = 0;
-    for (let ln = startLine; ln <= endLine && marked < MAX_FOCUS_ROWS; ln += 1, marked += 1) {
-      const cell =
-        fileQsa.call(fileEl, `.new-diff-line-number[data-line-number="${ln}"]`) ??
-        fileQsa.call(fileEl, `[data-line-number="${ln}"]`);
-      const row = (cell as { closest?: (s: string) => Element | null } | null)?.closest?.('tr');
-      if (row) {
-        row.classList?.add(FOCUS_LINE_CLASS);
-        focusRows.push(row);
-      }
+    // Dim the current file's non-focus rows, then mark the focus range across
+    // the rows rendered so far.
+    dimCurrentFileRows(hex);
+    markFocusRows(hex, startLine, endLine);
+
+    // Keep marking (and dimming new regions) as GitHub renders more rows. We
+    // observe a STABLE ancestor of every file, not `#diff-<hex>` itself — that
+    // element can be a placeholder that's replaced when the real rows mount, and
+    // a duplicate-id region means the rows may land in a sibling. Guarded: the
+    // observer is absent in the test stub / very old engines, where the one-shot
+    // pass above is the best we can do.
+    const MO = (win as { MutationObserver?: new (cb: () => void) => {
+      observe(target: Element, opts: { childList: boolean; subtree: boolean }): void;
+      disconnect(): void;
+    } }).MutationObserver;
+    const rootQ = (doc as { querySelector?: (s: string) => Element | null }).querySelector;
+    const observeRoot =
+      (typeof rootQ === 'function' &&
+        (rootQ.call(doc, '[data-testid="diff-content"]') ??
+          rootQ.call(doc, '[data-testid="progressive-diffs-list"]'))) ||
+      (doc as { body?: Element }).body ||
+      (doc as { documentElement?: Element }).documentElement;
+    if (typeof MO === 'function' && observeRoot) {
+      const observer = new MO(() => {
+        dimCurrentFileRows(hex);
+        markFocusRows(hex, startLine, endLine);
+      });
+      observer.observe(observeRoot, { childList: true, subtree: true });
+      rowObserver = observer;
     }
 
     // Click a grayed region to dismiss the spotlight (clicking a bright focus
@@ -316,7 +426,7 @@ export function createPageDriver(
       const line = chunk?.line;
       if (typeof line === 'number') {
         for (let attempt = 0; attempt < LINE_RETRIES; attempt += 1) {
-          const row = findLineRow(fileEl, line);
+          const row = findLineRow(doc, fileEl, hex, line);
           if (row) {
             target = row;
             break;
@@ -333,7 +443,7 @@ export function createPageDriver(
       // Spotlight the chunk's line range (dim everything else), when enabled and
       // we know the line; otherwise clear any prior dim (file-level fallback).
       if (spotlightEnabled && typeof line === 'number') {
-        applySpotlight(fileEl, line, chunk?.endLine ?? line);
+        applySpotlight(hex, line, chunk?.endLine ?? line);
       } else {
         clearSpotlight();
       }
