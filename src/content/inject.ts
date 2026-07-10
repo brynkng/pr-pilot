@@ -44,6 +44,7 @@ import {
   mountReader,
   mountVerdicts,
   mountBudget,
+  mountAuthorMode,
   makeVerdictMessenger,
   renderRecap,
   renderPrNote,
@@ -51,6 +52,7 @@ import {
   measureOverlayInsets,
   type ReaderHandle,
   type VerdictMessenger,
+  type AuthorModeStorage as AuthorModeStorageArea,
 } from './ui/index.js';
 
 /** The id of the shadow-DOM host element the overlay mounts into. */
@@ -88,6 +90,35 @@ export function readHeadShaFromDom(doc: Document): string | undefined {
   const clipboard = doc.querySelector<HTMLElement>('clipboard-copy[value]');
   const value = clipboard?.getAttribute('value');
   return value && /^[0-9a-f]{40}$/i.test(value) ? value : undefined;
+}
+
+/**
+ * Read the PR's base sha from the page if GitHub exposes it (advisory only,
+ * mirroring {@link readHeadShaFromDom}). Used ONLY by the author-mode export
+ * (U11) to fill `IntentCapturedAgainst.baseSha` — never for anchoring or
+ * anything security-relevant; the exported file is reviewed by the author
+ * before they commit it.
+ */
+export function readBaseShaFromDom(doc: Document): string | undefined {
+  const el = doc.querySelector<HTMLElement>('.base-ref [title]');
+  const title = el?.getAttribute('title');
+  return title && /^[0-9a-f]{7,40}$/i.test(title) ? title : undefined;
+}
+
+/**
+ * Read the PR's head branch name from the page if GitHub exposes it (advisory
+ * only). GitHub renders `owner:branch` in the head-ref element's text/title;
+ * we take the branch segment after the last `:`. Used only for author-mode
+ * export (U11) — informational (`capturedAgainst.headBranch`), never for
+ * anchoring.
+ */
+export function readHeadBranchFromDom(doc: Document): string | undefined {
+  const el = doc.querySelector<HTMLElement>('.head-ref');
+  const raw = el?.getAttribute('title') ?? el?.textContent ?? undefined;
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  const branch = trimmed.includes(':') ? trimmed.slice(trimmed.lastIndexOf(':') + 1) : trimmed;
+  return branch.length > 0 ? branch : undefined;
 }
 
 /** Derive full PR coordinates from the current location + DOM, if on a PR page. */
@@ -180,12 +211,15 @@ export function renderManifest(
   }
 
   // Sibling sub-containers so each panel's re-renders don't clobber the others.
+  const authorModeHost = doc.createElement('div');
+  authorModeHost.setAttribute('part', 'author-mode-host');
   const budgetHost = doc.createElement('div');
   budgetHost.setAttribute('part', 'budget-host');
   const readerHost = doc.createElement('div');
   readerHost.setAttribute('part', 'reader-host');
   const verdictHost = doc.createElement('div');
   verdictHost.setAttribute('part', 'verdict-host');
+  body.appendChild(authorModeHost);
   body.appendChild(budgetHost);
   body.appendChild(readerHost);
   body.appendChild(verdictHost);
@@ -256,8 +290,69 @@ export function renderManifest(
     },
   });
 
+  // Author mode (feat/author-mode-annotations U10/U11): an explicit, local-
+  // until-export toggle. Edits preview live onto the SAME manifest the reader
+  // paints, so re-syncing the reader/verdicts/page after each edit is exactly
+  // the same pattern the budget control above uses.
+  mountAuthorMode(
+    authorModeHost,
+    manifest,
+    { get currentChunkId() { return reader.currentChunkId; }, render: () => reader.render() },
+    browser.storage.local as unknown as AuthorModeStorageArea,
+    {
+      onChange: () => {
+        verdicts.onReaderRender();
+        syncPage();
+      },
+      resolveCapturedAgainst: () => {
+        const headBranch = readHeadBranchFromDom(doc);
+        return {
+          owner: manifest.pr.owner,
+          repo: manifest.pr.repo,
+          // Best-effort DOM reads (advisory only — the author reviews the
+          // exported JSON before committing it). Falls back to the head sha
+          // when the base sha isn't found on the page, so export still
+          // produces a schema-valid file rather than blocking on a DOM miss.
+          baseSha: readBaseShaFromDom(doc) ?? manifest.pr.headSha,
+          headSha: manifest.pr.headSha,
+          ...(headBranch !== undefined ? { headBranch } : {}),
+        };
+      },
+      onExport: (_file, text) => exportIntentFileText(doc, pageWin, text),
+    },
+  );
+
   // Point the page at the initially-selected chunk on mount.
   syncPage();
+}
+
+/**
+ * U11 export I/O: copy the intent-file JSON to the clipboard AND offer it as a
+ * download the author saves to `docs/intent/<branch>.json` and commits — no
+ * GitHub/token access, the content script only ever produces text (KTD1/KTD2).
+ * Both browser APIs are feature-detected so this degrades gracefully (and the
+ * dependency-free test DOM stub, which has neither, simply no-ops both paths).
+ */
+function exportIntentFileText(doc: Document, win: Window | undefined, text: string): void {
+  const nav = (win as { navigator?: { clipboard?: { writeText?: (s: string) => Promise<void> } } } | undefined)
+    ?.navigator;
+  if (nav?.clipboard?.writeText) {
+    void nav.clipboard.writeText(text).catch(() => {
+      /* clipboard permission denied — the download path below still offers the file */
+    });
+  }
+
+  const BlobCtor = (win as unknown as { Blob?: typeof Blob } | undefined)?.Blob;
+  const urlApi = (win as unknown as { URL?: typeof URL } | undefined)?.URL;
+  if (!BlobCtor || !urlApi?.createObjectURL) return; // stub/test environment — nothing more to do
+  const blob = new BlobCtor([text], { type: 'application/json' });
+  const url = urlApi.createObjectURL(blob);
+  const anchor = doc.createElement('a');
+  anchor.setAttribute('href', url);
+  anchor.setAttribute('download', 'intent.json');
+  const withClick = anchor as unknown as { click?: () => void };
+  if (typeof withClick.click === 'function') withClick.click();
+  urlApi.revokeObjectURL?.(url);
 }
 
 /**
