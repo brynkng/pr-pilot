@@ -31,6 +31,7 @@ import {
   type PrCoordinates,
 } from '../background/messages.js';
 import type { NarrativeManifest, PullRequestRef } from '../manifest-model/schema.js';
+import type { IntentFile } from '../manifest-model/intent.js';
 import { reconcileReviewState, type ReconcileResult } from '../storage/state.js';
 import { createPageDriver } from './page-driver.js';
 import {
@@ -185,12 +186,19 @@ export function attachVerdictSync(reader: ReaderHandle, onRender: () => void): v
  * SECURITY (enforced from U2): all PR-derived strings render via `textContent` /
  * safe DOM APIs — never `innerHTML` with unescaped PR content (KTD, U6/U7). The
  * `./ui/` modules uphold this; `renderManifest` merely mounts them.
+ *
+ * `existingIntent` (feat/author-mode-annotations, R6 two-writer reconcile): the
+ * committed `docs/intent/<branch>.json` the SW fetched for this PR, when one
+ * exists (carried on {@link GetManifestResponse.intentFile}). Threaded straight
+ * into the author-mode controller's `resolveExistingIntent` so export unions
+ * local edits against it by anchor identity instead of exporting local-edits-only.
  */
 export function renderManifest(
   container: ShadowRoot | HTMLElement,
   manifest: NarrativeManifest,
   messenger: VerdictMessenger = defaultVerdictMessenger(),
   recap?: ReconcileResult,
+  existingIntent?: IntentFile,
 ): void {
   const doc = container.ownerDocument ?? document;
   // Mount inside the visible, draggable/dockable panel (not the bare host).
@@ -304,6 +312,10 @@ export function renderManifest(
         verdicts.onReaderRender();
         syncPage();
       },
+      // R6 two-writer reconcile: union local edits against the SAME committed
+      // intent file the SW fetched for this PR (when one exists), by anchor
+      // identity — never local-edits-only when a skill-authored file exists.
+      resolveExistingIntent: () => existingIntent,
       resolveCapturedAgainst: () => {
         const headBranch = readHeadBranchFromDom(doc);
         return {
@@ -600,7 +612,7 @@ export async function mountOverlay(
       // unchanged chunks (contentHash-primary) and recap what changed. A failed
       // state fetch must not block the Reader — degrade to a fresh review.
       const recap = await reconcileOnReopen(response.manifest, messenger);
-      renderManifest(root, response.manifest, verdictMessenger, recap);
+      renderManifest(root, response.manifest, verdictMessenger, recap, response.intentFile);
     } else if (response.appNotInstalled) {
       // Install-gating (U3.1): show an actionable prompt (+ install link if any).
       renderInstallGate(root, response.error, response.installUrl);

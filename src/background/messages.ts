@@ -13,6 +13,7 @@
  */
 
 import type { NarrativeManifest, PullRequestRef, ReviewVerdict } from '../manifest-model/schema.js';
+import type { IntentFile } from '../manifest-model/intent.js';
 import type { SubmitVerdictReviewResult } from './github/reviews.js';
 
 /** Discriminators for every content→SW message. */
@@ -156,9 +157,19 @@ export interface ReviewState {
  * set so the overlay renders an actionable install prompt; `installUrl` is the
  * `github.com/apps/<slug>/installations/new` link when a slug is configured
  * (omitted otherwise). Neither carries any token/secret.
+ *
+ * `intentFile` (feat/author-mode-annotations, R6 two-writer reconcile) carries
+ * the SAME committed `docs/intent/<branch>.json` the SW fetched and fed to
+ * offscreen analysis (parsed + validated), when one exists for this PR. This
+ * lets the content script's author mode reconcile local edits against it at
+ * export time (`AuthorModeController`'s `resolveExistingIntent`) instead of
+ * exporting local-edits-only. Omitted when no intent file was found, or it
+ * failed validation (the same tolerant, never-throw posture the offscreen
+ * merge already has — a malformed intent file degrades to "as if absent"
+ * here too).
  */
 export type GetManifestResponse =
-  | { ok: true; manifest: NarrativeManifest }
+  | { ok: true; manifest: NarrativeManifest; intentFile?: IntentFile }
   | { ok: false; error: string; appNotInstalled?: boolean; installUrl?: string };
 
 /** The SW's response to {@link GetReviewStateRequest}. */
