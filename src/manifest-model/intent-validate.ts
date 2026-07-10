@@ -145,6 +145,12 @@ function validateEntry(value: unknown, path: string, issues: IntentValidationIss
   if ('unit' in value && !isOptionalString(value['unit'])) {
     issues.push({ path: `${path}.unit`, message: 'unit must be a string when present' });
   }
+  if ('important' in value && value['important'] !== undefined && typeof value['important'] !== 'boolean') {
+    issues.push({ path: `${path}.important`, message: 'important must be a boolean when present' });
+  }
+  if ('note' in value && !isOptionalString(value['note'])) {
+    issues.push({ path: `${path}.note`, message: 'note must be a string when present' });
+  }
   // NOTE: unknown fields on the entry are intentionally NOT rejected (forward-compat).
 }
 
@@ -202,6 +208,10 @@ export function validateIntentFile(input: unknown): IntentValidationResult {
     issues.push({ path: 'entries', message: 'entries is required and must be an array' });
   } else {
     input['entries'].forEach((entry, i) => validateEntry(entry, `entries[${i}]`, issues));
+  }
+
+  if ('note' in input && !isOptionalString(input['note'])) {
+    issues.push({ path: 'note', message: 'note must be a string when present' });
   }
 
   if (issues.length > 0) {

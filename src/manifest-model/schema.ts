@@ -226,6 +226,26 @@ export interface Chunk {
   noise?: NoiseClassification;
   /** Optional decision-node container for this chunk (R6). */
   decision?: DecisionNode;
+  /**
+   * Author-mode annotation (feat/author-mode-annotations U1/R7-R9): the author
+   * marked this chunk important. UN-guarded at merge time (unlike `score`/
+   * `noise`/`signals` — see `STRUCTURAL_FACT_KEYS` in `analysis/enrich.ts`), so
+   * an authored entry can set it directly. Its *effect* — pinning above the
+   * safe stop and overriding noise demotion — is applied downstream by
+   * `content/ui/budget.ts#planBudget` and `content/ui/model.ts#projectManifest`,
+   * never by mutating ranking/noise facts. Always carries `authored`
+   * provenance via this chunk's `provenance` field when set (structural
+   * ranking never sets it in v1).
+   */
+  important?: boolean;
+  /**
+   * Author-mode annotation (feat/author-mode-annotations U1/R10, R12):
+   * freeform prose distinct from the structured `decision` — no chosen/
+   * rationale/alternatives scaffolding. Rendered beside the chunk's code via
+   * `textContent` only (attacker-controlled PR/author string). Always carries
+   * `authored` provenance via this chunk's `provenance` field when set.
+   */
+  note?: string;
   /** Provenance of this chunk's semantic content (structural in v1). */
   provenance: Provenance;
   /** Optional confidence for inferred/authored chunk content. */
@@ -276,6 +296,14 @@ export interface NarrativeManifest {
   sequence: NarrativeSequence;
   /** Review verdicts recorded so far. Empty on a freshly-built manifest. */
   verdicts: ReviewVerdict[];
+  /**
+   * Optional whole-PR freeform note (feat/author-mode-annotations U1/U4/R11),
+   * carried from the intent file's root `note` during offscreen assembly.
+   * Rendered as a banner at the top of the reader, distinct from the U8
+   * re-entry recap. Undefined when no intent file (or no root note) was
+   * present — the common (v1-only) case.
+   */
+  note?: string;
 }
 
 /** Minimal identity of the PR a manifest describes. */
