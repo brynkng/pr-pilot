@@ -22,13 +22,34 @@ const OVERLAY_STATE_KEY = 'prnr.overlay.v1';
 export const DOCKS = ['float', 'left', 'right', 'top', 'bottom'] as const;
 export type Dock = (typeof DOCKS)[number];
 
-/** Persisted placement. `left`/`top` apply only while floating. */
+/**
+ * Persisted placement. `left`/`top` apply only while floating. Sizes are kept
+ * per dock-family so each placement remembers its own dimensions: `floatW`/
+ * `floatH` for the floating panel, `sideW` for the left/right edge docks
+ * (width), `edgeH` for the top/bottom edge docks (height).
+ */
 interface OverlayState {
   dock: Dock;
   left?: number;
   top?: number;
   collapsed?: boolean;
+  floatW?: number;
+  floatH?: number;
+  sideW?: number;
+  edgeH?: number;
 }
+
+/** The viewport space the panel reserves along each edge, in CSS px. */
+export interface OverlayInsets {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+}
+
+/** Minimum panel dimensions while resizing (px), so it can't be dragged shut. */
+const MIN_WIDTH = 260;
+const MIN_HEIGHT = 140;
 
 /** Remembers the body container per host so re-renders reuse the chrome. */
 const bodies = new WeakMap<object, El>();
@@ -52,7 +73,7 @@ const OVERLAY_CSS = `
   border: 1px solid rgba(31,35,40,0.15); border-radius: 8px;
   box-shadow: 0 8px 32px rgba(0,0,0,0.28);
   font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-  max-width: 100vw; max-height: 100vh;
+  min-width: 260px; min-height: 140px; max-width: 100vw; max-height: 100vh;
 }
 @media (prefers-color-scheme: dark) {
   .prnr-panel { background: #0d1117; color: #e6edf3; border-color: rgba(240,246,252,0.15); }
@@ -62,8 +83,30 @@ const OVERLAY_CSS = `
 .prnr-panel[data-dock="left"]   { top: 0; left: 0; height: 100vh; width: min(440px, 92vw); border-radius: 0; }
 .prnr-panel[data-dock="top"]    { top: 0; left: 0; width: 100vw; height: 46vh; border-radius: 0; }
 .prnr-panel[data-dock="bottom"] { bottom: 0; left: 0; width: 100vw; height: 46vh; border-radius: 0; }
-.prnr-panel[data-collapsed="true"] { height: auto; }
+.prnr-panel[data-collapsed="true"] { height: auto; min-height: 0; }
 .prnr-panel[data-collapsed="true"] .prnr-panel-body { display: none; }
+
+/* ---- Resize handles ----------------------------------------------------- */
+/* One handle per resizable edge/corner; only the one matching the current dock
+   is shown. Each sits just inside the panel border and is invisible until
+   hovered, so it never competes visually with the content. */
+.prnr-resize { position: absolute; z-index: 2; display: none; touch-action: none; }
+.prnr-resize-e { top: 0; right: -3px; width: 8px; height: 100%; cursor: ew-resize; }
+.prnr-resize-w { top: 0; left: -3px; width: 8px; height: 100%; cursor: ew-resize; }
+.prnr-resize-s { left: 0; bottom: -3px; height: 8px; width: 100%; cursor: ns-resize; }
+.prnr-resize-n { left: 0; top: -3px; height: 8px; width: 100%; cursor: ns-resize; }
+.prnr-resize-se { right: 0; bottom: 0; width: 16px; height: 16px; cursor: nwse-resize; }
+.prnr-resize-se::after {
+  content: ""; position: absolute; right: 3px; bottom: 3px; width: 7px; height: 7px;
+  border-right: 2px solid var(--prnr-muted); border-bottom: 2px solid var(--prnr-muted);
+  opacity: 0.6;
+}
+.prnr-panel[data-dock="float"]  .prnr-resize-se { display: block; }
+.prnr-panel[data-dock="left"]   .prnr-resize-e  { display: block; }
+.prnr-panel[data-dock="right"]  .prnr-resize-w  { display: block; }
+.prnr-panel[data-dock="top"]    .prnr-resize-s  { display: block; }
+.prnr-panel[data-dock="bottom"] .prnr-resize-n  { display: block; }
+.prnr-panel[data-collapsed="true"] .prnr-resize { display: none; }
 .prnr-panel-bar {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
   padding: 6px 6px 6px 10px; background: rgba(31,35,40,0.06);
@@ -322,19 +365,35 @@ function loadState(win: (Window & typeof globalThis) | undefined): OverlayState 
   return { dock: 'float' };
 }
 
-/** Persist the current placement read off the panel. Never throws. */
+/**
+ * Persist the current placement read off the panel. Merges with the stored
+ * state so each dock family keeps its own size even when another dock is
+ * currently active. Never throws.
+ */
 function saveState(win: (Window & typeof globalThis) | undefined, panel: El): void {
   try {
+    const dock = (panel.getAttribute('data-dock') as Dock) ?? 'float';
     const state: OverlayState = {
-      dock: (panel.getAttribute('data-dock') as Dock) ?? 'float',
+      ...loadState(win),
+      dock,
       collapsed: panel.getAttribute('data-collapsed') === 'true',
     };
     const style = (panel as unknown as { style?: CSSStyleDeclaration }).style;
-    if (style && state.dock === 'float') {
-      const left = Number.parseFloat(style.left);
-      const top = Number.parseFloat(style.top);
-      if (Number.isFinite(left)) state.left = left;
-      if (Number.isFinite(top)) state.top = top;
+    if (style) {
+      const width = Number.parseFloat(style.width);
+      const height = Number.parseFloat(style.height);
+      if (dock === 'float') {
+        const left = Number.parseFloat(style.left);
+        const top = Number.parseFloat(style.top);
+        if (Number.isFinite(left)) state.left = left;
+        if (Number.isFinite(top)) state.top = top;
+        if (Number.isFinite(width)) state.floatW = width;
+        if (Number.isFinite(height)) state.floatH = height;
+      } else if (dock === 'left' || dock === 'right') {
+        if (Number.isFinite(width)) state.sideW = width;
+      } else if (Number.isFinite(height)) {
+        state.edgeH = height;
+      }
     }
     win?.localStorage?.setItem(OVERLAY_STATE_KEY, JSON.stringify(state));
   } catch {
@@ -353,15 +412,39 @@ function applyFloatCoords(panel: El, state: OverlayState): void {
   if (state.top !== undefined) style.top = `${state.top}px`;
 }
 
-/** Switch the panel's dock; clears inline float coords when docking to an edge. */
+/** Apply the persisted size for the panel's CURRENT dock to its inline style. */
+function applySize(panel: El, state: OverlayState): void {
+  const style = (panel as unknown as { style?: CSSStyleDeclaration }).style;
+  if (!style) return;
+  if (state.dock === 'float') {
+    if (state.floatW !== undefined) style.width = `${state.floatW}px`;
+    if (state.floatH !== undefined) style.height = `${state.floatH}px`;
+  } else if (state.dock === 'left' || state.dock === 'right') {
+    if (state.sideW !== undefined) style.width = `${state.sideW}px`;
+  } else if (state.edgeH !== undefined) {
+    style.height = `${state.edgeH}px`;
+  }
+}
+
+/**
+ * Switch the panel's dock; clears inline coords/size that don't apply to the new
+ * dock, then restores that dock family's remembered size.
+ */
 function setDock(panel: El, dock: Dock, win: (Window & typeof globalThis) | undefined): void {
   panel.setAttribute('data-dock', dock);
   const style = (panel as unknown as { style?: CSSStyleDeclaration }).style;
-  if (style && dock !== 'float') {
-    style.left = '';
-    style.top = '';
-    style.right = '';
+  if (style) {
+    // Drop the previous dock's inline overrides so the new dock's CSS defaults
+    // (and its own remembered size, applied next) take effect cleanly.
+    style.width = '';
+    style.height = '';
+    if (dock !== 'float') {
+      style.left = '';
+      style.top = '';
+      style.right = '';
+    }
   }
+  applySize(panel, { ...loadState(win), dock });
   // Reflect the active dock on the control buttons (feature-detected DOM only).
   syncDockPressed(panel);
   saveState(win, panel);
@@ -414,6 +497,81 @@ function wireDrag(
   win.addEventListener('mouseup', () => {
     if (!dragging) return;
     dragging = false;
+    saveState(win, panel);
+  });
+}
+
+/** The resize handles, keyed by the direction each one drags. */
+const RESIZE_HANDLES: ReadonlyArray<{ dir: string; label: string }> = [
+  { dir: 'e', label: 'Resize width' },
+  { dir: 'w', label: 'Resize width' },
+  { dir: 'n', label: 'Resize height' },
+  { dir: 's', label: 'Resize height' },
+  { dir: 'se', label: 'Resize' },
+];
+
+/** Build the (dock-filtered, CSS-shown) resize handles for the panel edges. */
+function buildResizeHandles(doc: Document): El[] {
+  return RESIZE_HANDLES.map((h) => {
+    const handle = makeEl(doc, 'div', {
+      className: `prnr-resize prnr-resize-${h.dir}`,
+      attrs: { part: `resize-${h.dir}`, 'data-resize': h.dir, 'aria-hidden': 'true', title: h.label },
+    });
+    return handle;
+  });
+}
+
+/** Clamp `value` into `[min, max]` (max guards against an absent window dim). */
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(value, max > min ? max : value));
+}
+
+/**
+ * Wire drag-to-resize on the edge/corner handles (feature-detected). Each handle
+ * declares its direction via `data-resize`; a handle containing `e`/`w` resizes
+ * width, `n`/`s` resizes height (with the edge-docked panel anchored to the
+ * opposite side, so `w`/`n` grow as the pointer moves toward the anchor). The
+ * final size persists per dock family via {@link saveState}.
+ */
+function wireResize(panel: El, handles: El[], win: (Window & typeof globalThis) | undefined): void {
+  const style = (panel as unknown as { style?: CSSStyleDeclaration }).style;
+  if (!win || !style) return;
+
+  let dir: string | undefined;
+  let startX = 0;
+  let startY = 0;
+  let startW = 0;
+  let startH = 0;
+
+  for (const handle of handles) {
+    const events = handle as unknown as { addEventListener?: (t: string, h: (e: MouseEvent) => void) => void };
+    if (typeof events.addEventListener !== 'function') continue;
+    events.addEventListener('mousedown', (e: MouseEvent) => {
+      const rect = (panel as unknown as { getBoundingClientRect?: () => DOMRect }).getBoundingClientRect?.();
+      dir = handle.getAttribute('data-resize') ?? undefined;
+      startX = e.clientX;
+      startY = e.clientY;
+      startW = rect ? rect.width : Number.parseFloat(style.width) || 0;
+      startH = rect ? rect.height : Number.parseFloat(style.height) || 0;
+      e.preventDefault?.();
+      // Don't let the title-bar drag handler also fire for a corner/edge grab.
+      (e as unknown as { stopPropagation?: () => void }).stopPropagation?.();
+    });
+  }
+  win.addEventListener('mousemove', (e: MouseEvent) => {
+    if (!dir) return;
+    const dx = e.clientX - startX;
+    const dy = e.clientY - startY;
+    const maxW = win.innerWidth || Number.MAX_SAFE_INTEGER;
+    const maxH = win.innerHeight || Number.MAX_SAFE_INTEGER;
+    if (dir.includes('e')) style.width = `${clamp(startW + dx, MIN_WIDTH, maxW)}px`;
+    if (dir.includes('w')) style.width = `${clamp(startW - dx, MIN_WIDTH, maxW)}px`;
+    if (dir.includes('s')) style.height = `${clamp(startH + dy, MIN_HEIGHT, maxH)}px`;
+    if (dir.includes('n')) style.height = `${clamp(startH - dy, MIN_HEIGHT, maxH)}px`;
+  });
+  win.addEventListener('mouseup', () => {
+    if (!dir) return;
+    dir = undefined;
     saveState(win, panel);
   });
 }
@@ -491,13 +649,55 @@ export function ensureOverlayChrome(container: ShadowRoot | HTMLElement, doc: Do
   });
   const bar = buildBar(doc, panel, win);
   const body = makeEl(doc, 'div', { className: 'prnr-panel-body', attrs: { part: 'panel-body' } });
-  append(panel, bar, body);
+  const handles = buildResizeHandles(doc);
+  append(panel, bar, body, ...handles);
   container.appendChild(panel);
 
   applyFloatCoords(panel, state);
+  applySize(panel, state);
   syncDockPressed(panel);
   wireDrag(panel, bar, win);
+  wireResize(panel, handles, win);
 
   bodies.set(container, body);
   return body;
+}
+
+/**
+ * Measure the viewport space the overlay panel currently reserves along each
+ * edge, so the page driver can scroll the diff to a spot the panel doesn't
+ * cover. Derived from the panel's live bounding rect (it's `position: fixed`, so
+ * the rect is already viewport-relative) rather than its dock attribute, which
+ * also handles the collapsed-bar case naturally. A floating panel — which
+ * touches no full edge — reserves nothing (the user can drag it aside). Guarded
+ * for the test stub and never throws.
+ */
+export function measureOverlayInsets(
+  container: ShadowRoot | HTMLElement,
+  win: (Window & typeof globalThis) | undefined,
+): OverlayInsets {
+  const zero: OverlayInsets = { top: 0, right: 0, bottom: 0, left: 0 };
+  try {
+    const query = (container as unknown as { querySelector?: (s: string) => El | null }).querySelector;
+    const panel = typeof query === 'function' ? query.call(container, '.prnr-panel') : null;
+    const rect = (panel as unknown as { getBoundingClientRect?: () => DOMRect } | null)?.getBoundingClientRect?.();
+    const w = win?.innerWidth ?? 0;
+    const h = win?.innerHeight ?? 0;
+    if (!rect || !w || !h) return zero;
+
+    const touchesLeft = rect.left <= 2;
+    const touchesRight = rect.right >= w - 2;
+    const touchesTop = rect.top <= 2;
+    const touchesBottom = rect.bottom >= h - 2;
+    const spansWidth = touchesLeft && touchesRight;
+    const spansHeight = touchesTop && touchesBottom;
+
+    if (spansWidth && touchesTop && !spansHeight) return { ...zero, top: rect.bottom };
+    if (spansWidth && touchesBottom && !spansHeight) return { ...zero, bottom: h - rect.top };
+    if (spansHeight && touchesLeft && !spansWidth) return { ...zero, left: rect.right };
+    if (spansHeight && touchesRight && !spansWidth) return { ...zero, right: w - rect.left };
+    return zero;
+  } catch {
+    return zero;
+  }
 }
