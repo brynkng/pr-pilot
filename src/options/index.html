@@ -455,6 +455,20 @@
       <p class="section-label">Reading preferences</p>
 
       <div class="pref">
+        <label class="toggle" for="auto-open-toggle">
+          <input id="auto-open-toggle" type="checkbox" checked />
+          <span>Open PR Pilot automatically on pull requests</span>
+        </label>
+        <p class="hint">
+          When off, PR Pilot stays out of the way. Open it on any pull request with the button below.
+        </p>
+        <div class="row">
+          <button id="open-here" type="button" class="secondary">Open on the current pull request</button>
+        </div>
+        <div id="open-here-status" class="status" role="status" aria-live="polite"></div>
+      </div>
+
+      <div class="pref">
         <label class="toggle" for="spotlight-toggle">
           <input id="spotlight-toggle" type="checkbox" checked />
           <span>Spotlight code on the page (dim everything except the current chunk)</span>

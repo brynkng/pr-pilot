@@ -22,12 +22,15 @@ import { GithubUserTokenProvider } from '../background/github/auth.js';
 import {
   saveAppSlugOverride,
   saveClientIdOverride,
+  loadAutoOpenEnabled,
+  saveAutoOpenEnabled,
   loadSpotlightEnabled,
   saveSpotlightEnabled,
   loadHistorySignalsEnabled,
   saveHistorySignalsEnabled,
   type ClientIdStorage,
 } from '../config.js';
+import { OPEN_OVERLAY } from '../background/messages.js';
 import { DEVICE_VERIFICATION_URL } from '../background/github/device-flow.js';
 import {
   GET_AUTH_STATE,
@@ -390,8 +393,72 @@ function bootstrap(): void {
 
   bindOptionsPage(elements);
   void bootstrapDeviceFlow(doc);
+  void bootstrapAutoOpenToggle(doc);
+  void bootstrapOpenHereButton(doc);
   void bootstrapSpotlightToggle(doc);
   void bootstrapHistorySignalsToggle(doc);
+}
+
+/**
+ * Wire the "Open PR Pilot automatically on pull requests" preference checkbox to
+ * `chrome.storage.local` (via {@link loadAutoOpenEnabled}/{@link saveAutoOpenEnabled}).
+ * The content script reads it on each mount attempt. Default ON. Best-effort and
+ * browser-only, mirroring {@link bootstrapSpotlightToggle}.
+ */
+async function bootstrapAutoOpenToggle(doc: Document): Promise<void> {
+  const toggle = doc.getElementById('auto-open-toggle');
+  if (!(toggle instanceof HTMLInputElement)) return;
+  const { default: browser } = await import('webextension-polyfill');
+  const storage = browser.storage.local as unknown as ClientIdStorage & {
+    set(items: Record<string, unknown>): Promise<void>;
+  };
+  try {
+    toggle.checked = await loadAutoOpenEnabled(storage);
+  } catch {
+    toggle.checked = true; // default on
+  }
+  toggle.addEventListener('change', () => {
+    void saveAutoOpenEnabled(toggle.checked, storage);
+  });
+}
+
+/**
+ * Wire the "Open on the current pull request" button: message the active tab's
+ * content script to force-open the overlay (bypassing the auto-open preference),
+ * then close the popup. Surfaces a hint when the active tab isn't a GitHub PR.
+ * Best-effort and browser-only.
+ */
+async function bootstrapOpenHereButton(doc: Document): Promise<void> {
+  const button = doc.getElementById('open-here');
+  if (!(button instanceof HTMLButtonElement)) return;
+  const statusEl = doc.getElementById('open-here-status');
+  const setStatus = (message: string, tone: 'ok' | 'error' | 'neutral'): void => {
+    if (!statusEl) return;
+    statusEl.textContent = message;
+    statusEl.setAttribute('data-tone', tone);
+  };
+  const { default: browser } = await import('webextension-polyfill');
+  button.addEventListener('click', () => {
+    void (async () => {
+      button.disabled = true;
+      try {
+        const tabs = await browser.tabs.query({ active: true, currentWindow: true });
+        const tab = tabs[0];
+        const url = tab?.url ?? '';
+        if (tab?.id === undefined || !/^https:\/\/github\.com\/[^/]+\/[^/]+\/pull\/\d+/.test(url)) {
+          setStatus('Open a GitHub pull request in this tab first.', 'error');
+          return;
+        }
+        await browser.tabs.sendMessage(tab.id, { type: OPEN_OVERLAY, target: 'content' });
+        // The overlay is now up on the page; nothing more to show here.
+        globalThis.close?.();
+      } catch (err) {
+        setStatus(`Could not open PR Pilot: ${errorMessage(err)}`, 'error');
+      } finally {
+        button.disabled = false;
+      }
+    })();
+  });
 }
 
 /**
