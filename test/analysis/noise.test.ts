@@ -13,6 +13,7 @@ import {
   RENAME_SIMILARITY_THRESHOLD,
   classifyFile,
   classifyFiles,
+  classifyMovedChunks,
   combineGitAttributes,
   generatedReasonForPath,
   generatedReasonForContent,
@@ -23,6 +24,7 @@ import {
 } from '../../src/analysis/noise.js';
 import { ensureGrammars, __resetGrammarCacheForTests } from '../../src/analysis/segment.js';
 import type { AnalysisFile } from '../../src/analysis/types.js';
+import type { Chunk } from '../../src/manifest-model/schema.js';
 import { __setAstGrepWasmBytesLoaderForTests } from '../../src/analysis/astgrep.js';
 import { fsGrammarLoader, fsAstGrepWasmBytes } from './_grammars.js';
 
@@ -295,5 +297,85 @@ describe('every demotion carries a reason; substantive files are not demoted', (
       expect(classification.reason.trim().length).toBeGreaterThan(0);
       expect(classification.provenance).toBe('structural');
     }
+  });
+});
+
+describe('classifyMovedChunks (move / refactor detection)', () => {
+  const FN = [
+    'function computeTotal(items) {',
+    '  let total = 0;',
+    '  for (const item of items) {',
+    '    total += item.price * item.quantity;',
+    '  }',
+    '  return total;',
+    '}',
+  ];
+  /** The same function with every identifier renamed (structure unchanged). */
+  const FN_RENAMED = [
+    'function computeSum(entries) {',
+    '  let sum = 0;',
+    '  for (const entry of entries) {',
+    '    sum += entry.cost * entry.count;',
+    '  }',
+    '  return sum;',
+    '}',
+  ];
+
+  /** A file whose OLD side contains `lines` (a pure deletion of that block). */
+  const removedFile = (path: string, lines: string[]): AnalysisFile =>
+    file({ path, patch: modifyPatch(lines, []) });
+
+  /** A new-side chunk carrying `code` for `path`. */
+  const chunk = (id: string, path: string, code: string): Chunk => ({
+    id,
+    contentHash: `sha256:${id}`,
+    path,
+    title: id,
+    code,
+    signals: [],
+    provenance: 'structural',
+  });
+
+  it('demotes a verbatim cross-file move as noise "moved"', () => {
+    const files = [removedFile('src/old.ts', FN)];
+    const chunks = [chunk('src/new.ts#0', 'src/new.ts', FN.join('\n'))];
+    const moved = classifyMovedChunks(chunks, files, { availableLanguages: languages });
+    const c = moved.get('src/new.ts#0');
+    expect(c?.kind).toBe('moved');
+    expect(c?.reason).toMatch(/moved unchanged from src\/old\.ts/i);
+    expect(c?.reason).toContain('computeTotal');
+    expect(c?.provenance).toBe('structural');
+  });
+
+  it('detects a move where only identifiers were renamed', () => {
+    const files = [removedFile('src/old.ts', FN)];
+    const chunks = [chunk('src/new.ts#0', 'src/new.ts', FN_RENAMED.join('\n'))];
+    const moved = classifyMovedChunks(chunks, files, { availableLanguages: languages });
+    const c = moved.get('src/new.ts#0');
+    expect(c?.kind).toBe('moved');
+    expect(c?.reason).toMatch(/identifiers renamed/i);
+  });
+
+  it('does NOT flag an in-place edit (match only within the same file)', () => {
+    // The function is removed from AND re-added to the same path → not a move.
+    const files = [removedFile('src/same.ts', FN)];
+    const chunks = [chunk('src/same.ts#0', 'src/same.ts', FN.join('\n'))];
+    const moved = classifyMovedChunks(chunks, files, { availableLanguages: languages });
+    expect(moved.has('src/same.ts#0')).toBe(false);
+  });
+
+  it('does NOT flag a tiny declaration below the signature-size threshold', () => {
+    const tiny = ['const answer = 42;'];
+    const files = [removedFile('src/old.ts', tiny)];
+    const chunks = [chunk('src/new.ts#0', 'src/new.ts', tiny.join('\n'))];
+    const moved = classifyMovedChunks(chunks, files, { availableLanguages: languages });
+    expect(moved.has('src/new.ts#0')).toBe(false);
+  });
+
+  it('emits nothing when no grammars are available', () => {
+    const files = [removedFile('src/old.ts', FN)];
+    const chunks = [chunk('src/new.ts#0', 'src/new.ts', FN.join('\n'))];
+    expect(classifyMovedChunks(chunks, files, {}).size).toBe(0);
+    expect(classifyMovedChunks(chunks, files, { availableLanguages: new Set() }).size).toBe(0);
   });
 });

@@ -96,7 +96,7 @@ export interface RankingSignal {
 }
 
 /** How a chunk was demoted below the noise floor, with a reason (R9, U4). */
-export type NoiseKind = 'rename' | 'generated' | 'format' | 'whitespace';
+export type NoiseKind = 'rename' | 'generated' | 'format' | 'whitespace' | 'moved';
 
 /** Records why a chunk was classified as mechanical noise. */
 export interface NoiseClassification {
