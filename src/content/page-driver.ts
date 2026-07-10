@@ -59,6 +59,14 @@ const LINE_RETRIES = 12;
 /** Delay between line-row re-checks (ms). */
 const LINE_RETRY_MS = 160;
 /**
+ * After scrolling the target into place, GitHub keeps rendering nearby rows and
+ * expanding placeholder heights, which shifts the target out from under us. We
+ * re-scroll a few times until it settles inside the band (or give up).
+ */
+const SETTLE_TRIES = 5;
+/** Delay between settle re-scrolls (ms). */
+const SETTLE_MS = 140;
+/**
  * Top space to keep clear of GitHub's OWN sticky chrome (PR header + file
  * toolbar) when the overlay isn't docked over the top. When it IS docked over
  * the top, the overlay's reported inset supersedes this and we add only a small
@@ -146,15 +154,21 @@ function scrollIntoView(el: Element, block: 'start' | 'center'): void {
  * lands its top just below the reserved top space (the overlay's top inset, or
  * GitHub's sticky chrome when the overlay is elsewhere); `block: 'center'`
  * centers it within the visible band (viewport minus the top/bottom insets), so
- * a top- or bottom-docked panel never hides the target. Falls back to the native
- * `scrollIntoView` when the window can't scroll-by or the element can't be
- * measured (the test stub, older engines).
+ * a top- or bottom-docked panel never hides the target.
+ *
+ * Uses ABSOLUTE `scrollTo`, not relative `scrollBy`: reveal scrolls twice (file
+ * container, then the target row once its lazily-rendered rows exist), and two
+ * in-flight relative smooth-scrolls stack and cancel — the net movement was ~0,
+ * so the page never followed across files. An absolute target is idempotent:
+ * the second call simply retargets the first. Falls back to native
+ * `scrollIntoView` when the window can't scroll or the element can't be measured
+ * (the test stub, older engines).
  */
 function scrollIntoBand(win: Window, el: Element, insets: OverlayInsets, block: 'start' | 'center'): void {
   const rect = (el as { getBoundingClientRect?: () => DOMRect }).getBoundingClientRect?.();
-  const scrollBy = (win as { scrollBy?: (o: ScrollToOptions) => void }).scrollBy;
+  const scrollTo = (win as { scrollTo?: (o: ScrollToOptions) => void }).scrollTo;
   const viewportH = win.innerHeight ?? 0;
-  if (!rect || typeof scrollBy !== 'function' || !viewportH) {
+  if (!rect || typeof scrollTo !== 'function' || !viewportH) {
     scrollIntoView(el, block);
     return;
   }
@@ -162,11 +176,31 @@ function scrollIntoBand(win: Window, el: Element, insets: OverlayInsets, block: 
   // otherwise below GitHub's own sticky header/toolbar.
   const bandTop = insets.top > 0 ? insets.top + DOCK_GAP : GH_STICKY_CLEARANCE;
   const bandBottom = viewportH - insets.bottom;
-  const delta =
+  // `rect.top` is viewport-relative; add the current scroll offset to get the
+  // element's absolute position, then place it at the band top (or centre).
+  const currentTop = (win as { scrollY?: number }).scrollY ?? 0;
+  const offsetInViewport =
     block === 'center'
       ? rect.top + rect.height / 2 - (bandTop + bandBottom) / 2
       : rect.top - bandTop;
-  scrollBy.call(win, { top: delta, left: 0, behavior: 'smooth' });
+  // Instant, not smooth: a smooth animation is still in flight when the settle
+  // loop re-measures, and it competes with GitHub's own lazy-render scroll
+  // adjustments — the jump plus the focus flash is the feedback.
+  scrollTo.call(win, { top: currentTop + offsetInViewport, left: 0, behavior: 'instant' });
+}
+
+/**
+ * Whether `el` currently sits within the usable viewport band (accounting for
+ * the overlay's reserved edges). Used to stop the reveal settle loop once the
+ * target has stopped moving. Assumes settled when it can't be measured (stub).
+ */
+function isInBand(win: Window, el: Element, insets: OverlayInsets): boolean {
+  const rect = (el as { getBoundingClientRect?: () => DOMRect }).getBoundingClientRect?.();
+  const viewportH = win.innerHeight ?? 0;
+  if (!rect || !viewportH) return true;
+  const bandTop = insets.top > 0 ? insets.top + DOCK_GAP : GH_STICKY_CLEARANCE;
+  const bandBottom = viewportH - insets.bottom;
+  return rect.top >= bandTop - 8 && rect.top <= bandBottom;
 }
 
 /** Flash the focus highlight on `el`, restarting the animation each time. */
@@ -490,7 +524,16 @@ export function createPageDriver(
 
       if (current && current !== target) current.classList?.remove(FOCUS_CLASS);
       highlight(target);
-      scrollIntoBand(win, target, insets, 'center');
+      // Scroll the target into the band, then re-scroll until it settles: lazy
+      // row rendering and placeholder-height corrections keep moving it after
+      // the first scroll, which is what left the page parked on the wrong file.
+      // Scroll, wait for layout to shift, and re-scroll if it drifted out.
+      for (let i = 0; i < SETTLE_TRIES; i += 1) {
+        scrollIntoBand(win, target, insets, 'center');
+        if (i === SETTLE_TRIES - 1) break;
+        await delay(win, SETTLE_MS);
+        if (isInBand(win, target, insets)) break;
+      }
       current = target;
 
       // Spotlight the chunk's changed windows (dim everything else) when enabled
