@@ -1,17 +1,17 @@
 ---
-name: author-intent
-description: Capture author-time PR intent — the "why" behind decisions made while writing code — by mining git signals (reverts, reflog dead-ends, deleted-then-rewritten blocks, "instead of/switched to" phrasing, TODO/HACK), verifying them with the author in a fast confirm/correct gate, and emitting docs/intent/<branch>.json for the PR Narrative Reader extension to ingest at review time. Use when the user asks to "capture intent", "record the why for this PR", "run author-intent", or before opening a PR whose branch has a real design reversal, rejected alternative, or non-obvious rationale worth carrying into review.
+name: pr-pilot-capture
+description: Capture author-time PR intent — the "why" behind decisions made while writing code — by mining git signals (reverts, reflog dead-ends, deleted-then-rewritten blocks, "instead of/switched to" phrasing, TODO/HACK), verifying them with the author in a fast confirm/correct gate, and emitting docs/intent/<branch>.json for the PR Pilot extension to ingest at review time. Use when the user asks to "capture intent", "record the why for this PR", "run pr-pilot-capture", or before opening a PR whose branch has a real design reversal, rejected alternative, or non-obvious rationale worth carrying into review.
 ---
 
 # Author-intent capture (Mode 2)
 
 Harvest the "why" behind this branch's decisions **while it's still fresh** —
 then let the author verify it — and emit a committed
-`docs/intent/<head-branch-slug>.json` file the PR Narrative Reader extension
+`docs/intent/<head-branch-slug>.json` file the PR Pilot extension
 merges onto the structural diff at review time (upgrading a chunk's
 provenance from `structural` to `authored`; see
-`pr-narrative-reader/src/manifest-model/schema.ts` and
-`pr-narrative-reader/src/analysis/enrich.ts`).
+`pr-pilot/src/manifest-model/schema.ts` and
+`pr-pilot/src/analysis/enrich.ts`).
 
 This skill only ever **writes the intent file**. It does not open the PR, run
 review, or touch anything else in the working tree.
@@ -104,7 +104,7 @@ wording.
 ## Step 4 — Emit / update the intent file
 
 Build the `IntentFile` (schema in
-`pr-narrative-reader/src/manifest-model/intent.ts`):
+`pr-pilot/src/manifest-model/intent.ts`):
 
 ```jsonc
 {
@@ -124,7 +124,7 @@ Build the `IntentFile` (schema in
   the skill on the same branch should converge, not duplicate.
 - Write the file, then **validate it** with `parseIntentFile` /
   `validateIntentFile` from
-  `pr-narrative-reader/src/manifest-model/intent-validate.ts` as the
+  `pr-pilot/src/manifest-model/intent-validate.ts` as the
   correctness check — a skill run is NOT done until the emitted file
   round-trips through the validator with zero issues. If it doesn't, fix the
   file, don't loosen the check.
