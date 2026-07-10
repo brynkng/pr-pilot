@@ -184,6 +184,65 @@ describe('segment (structural, WASM)', () => {
     expect(fn.endLine).toBe(5);
   });
 
+  it('trims a chunk to its changed lines + context (code + changedRanges), not the whole declaration', async () => {
+    // A 17-line function where only line 9 was ADDED. The chunk should show the
+    // change plus a little context — not the whole function.
+    const content = [
+      'export function big(): number {', // 1
+      '  const a = 1;', // 2
+      '  const b = 2;', // 3
+      '  const c = 3;', // 4
+      '  const d = 4;', // 5
+      '  const e = 5;', // 6
+      '  const f = 6;', // 7
+      '  const g = 7;', // 8
+      '  const NEW = 99;', // 9  <- added
+      '  const h = 8;', // 10
+      '  const i = 9;', // 11
+      '  const j = 10;', // 12
+      '  const k = 11;', // 13
+      '  const l = 12;', // 14
+      '  const m = 13;', // 15
+      '  return a;', // 16
+      '}', // 17
+    ].join('\n');
+    // Unified diff: one added line (new line 9), everything else context.
+    const patch = [
+      '@@ -1,16 +1,17 @@',
+      ' export function big(): number {',
+      '   const a = 1;',
+      '   const b = 2;',
+      '   const c = 3;',
+      '   const d = 4;',
+      '   const e = 5;',
+      '   const f = 6;',
+      '   const g = 7;',
+      '+  const NEW = 99;',
+      '   const h = 8;',
+      '   const i = 9;',
+      '   const j = 10;',
+      '   const k = 11;',
+      '   const l = 12;',
+      '   const m = 13;',
+      '   return a;',
+      ' }',
+    ].join('\n');
+    const f = file({ path: 'src/big.ts', patch, content, additions: 1, status: 'modified' });
+
+    const chunks = await segment([f], { grammarLoader: fsGrammarLoader });
+    const fn = chunks.find((c) => c.title === 'export function big')!;
+
+    // The chunk still SPANS the whole function (page-driving/ranking context)...
+    expect(fn.line).toBe(1);
+    expect(fn.endLine).toBe(17);
+    // ...but the shown code is trimmed to the changed line + 3 lines of context.
+    expect(fn.changedRanges).toEqual([[6, 12]]);
+    expect(fn.code).toContain('const NEW = 99;'); // the change
+    expect(fn.code).toContain('const e = 5;'); // context (line 6)
+    expect(fn.code).not.toContain('const a = 1;'); // line 2 — outside the window
+    expect(fn.code).not.toContain('const m = 13;'); // line 15 — outside the window
+  });
+
   it('attaches per-chunk status, change size, and declared symbols for the ranker', async () => {
     const source = [
       'export function addOne(n: number): number {',

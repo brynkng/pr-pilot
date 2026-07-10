@@ -292,6 +292,31 @@ describe('page-driver spotlight on the /changes view', () => {
     expect(row54.classList.contains(FOCUS)).toBe(true);
   });
 
+  it('focuses only the chunk\'s changedRanges, not its whole span', async () => {
+    // The chunk spans lines 50-278 but only 100-110 changed. A rendered row at
+    // line 60 (inside the span, outside the changed window) must NOT be focused.
+    const path = 'src/render/Scene.tsx';
+    const hex = await sha256Hex(path);
+    const doc = new Doc();
+    const content = buildDiffContent(doc);
+    const region = addRegion(doc, content, hex);
+    const row60 = addRow(doc, region, hex, 60); // in span, NOT changed
+    const row105 = addRow(doc, region, hex, 105); // in the changed window
+
+    const driver = createPageDriver(makeWin(doc), { spotlight: true });
+    await driver.reveal({
+      path,
+      line: 50,
+      endLine: 278,
+      changedRanges: [[100, 110]],
+    } as unknown as Chunk);
+
+    expect(row105.classList.contains(FOCUS)).toBe(true);
+    expect(row60.classList.contains(FOCUS)).toBe(false);
+    // The scroll/highlight target is the changed row, not the unchanged one.
+    expect(row105.classList.contains('prnr-page-focus')).toBe(true);
+  });
+
   it('dims sibling files and clears everything on dispose', async () => {
     const path = 'src/render/Scene.tsx';
     const hex = await sha256Hex(path);
