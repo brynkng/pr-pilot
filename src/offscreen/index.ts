@@ -26,7 +26,7 @@ import {
   type NarrativeSequence,
 } from '../manifest-model/schema.js';
 import { segment } from '../analysis/segment.js';
-import { classifyFiles, parseGitAttributes } from '../analysis/noise.js';
+import { classifyFiles, classifyMovedChunks, parseGitAttributes } from '../analysis/noise.js';
 // U5's real ranker. U4 keeps `defaultRank` as the identity fallback and default
 // param (message contract intact); wiring `rank` at the auto-registration call
 // below is U2's single swap-in point that puts U5 into the production pipeline.
@@ -140,9 +140,17 @@ export async function runAnalysis(
     ...(gitattributes ? { gitattributes } : {}),
     availableLanguages: available,
   });
+  // PR-wide move/refactor detection: chunk-level noise for declarations relocated
+  // from elsewhere in the PR. Applied only to chunks NOT already demoted by their
+  // file's classification (a generated/renamed file stays that way).
+  const movedByChunkId = classifyMovedChunks(chunks, input.files, {
+    availableLanguages: available,
+  });
   const annotated: Chunk[] = chunks.map((chunk) => {
-    const classification = noiseByPath.get(chunk.path);
-    return classification ? { ...chunk, noise: classification } : chunk;
+    const fileClass = noiseByPath.get(chunk.path);
+    if (fileClass) return { ...chunk, noise: fileClass };
+    const movedClass = movedByChunkId.get(chunk.id);
+    return movedClass ? { ...chunk, noise: movedClass } : chunk;
   });
 
   // 3. Apply ranking via the injected seam (U5). It owns scores + sequence.

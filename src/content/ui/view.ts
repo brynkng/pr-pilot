@@ -264,7 +264,7 @@ export function renderNoiseNode(
     makeEl(doc, 'span', { text: chunk.title, className: 'prnr-noise-title' }),
     makeEl(doc, 'span', { text: chunk.path, className: 'prnr-noise-path' }),
   );
-  // Kind pill (rename/generated/format/whitespace) — a fixed enum, safe.
+  // Kind pill (rename/generated/format/whitespace/moved) — a fixed enum, safe.
   if (chunk.noise) {
     append(
       summary,
