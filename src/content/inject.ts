@@ -23,20 +23,23 @@ import browser from 'webextension-polyfill';
 import {
   GET_MANIFEST,
   GET_REVIEW_STATE,
+  isOpenOverlayRequest,
   type GetManifestRequest,
   type GetManifestResponse,
   type GetReviewStateRequest,
   type GetReviewStateResponse,
   type PrCoordinates,
 } from '../background/messages.js';
-import type { NarrativeManifest } from '../manifest-model/schema.js';
+import type { NarrativeManifest, PullRequestRef } from '../manifest-model/schema.js';
 import { reconcileReviewState, type ReconcileResult } from '../storage/state.js';
 import { createPageDriver } from './page-driver.js';
 import {
+  loadAutoOpenEnabled,
   loadSpotlightEnabled,
   SPOTLIGHT_ENABLED_STORAGE_KEY,
   type ClientIdStorage,
 } from '../config.js';
+import { makeButton, makeEl } from './ui/view.js';
 import {
   mountReader,
   mountVerdicts,
@@ -198,13 +201,13 @@ export function renderManifest(
         getInsets: () => measureOverlayInsets(container, pageWin as Window & typeof globalThis),
       })
     : undefined;
-  const hint = makePageHint(doc, body);
+  const cta = makeFilesChangedCta(doc, body, manifest.pr, pageWin);
   const syncPage = (): void => {
     if (!driver) return;
     const chunk = reader.currentChunkId ? chunkById.get(reader.currentChunkId) : undefined;
     void driver
       .reveal(chunk)
-      .then((status) => hint.setVisible(status === 'no-diff-view'))
+      .then((status) => cta.setVisible(status === 'no-diff-view'))
       .catch(() => {
         /* a highlight failure must never break navigation */
       });
@@ -251,26 +254,58 @@ export function renderManifest(
 }
 
 /**
- * A dismissable one-line hint shown inside the panel when the reviewer isn't on
- * a diff view (so the page can't be driven). Static text — no PR content. Lives
- * at the top of the panel body and is toggled by the page-driver sync.
+ * The "Files changed" call-to-action shown inside the panel when the reviewer
+ * isn't on a diff view (e.g. the PR overview / Conversation tab), so PR Pilot
+ * can't point at the code. It states what's needed and offers a button that
+ * navigates to the PR's `/files` view — we NEVER redirect automatically; the
+ * reviewer stays where they are until they click. Lives at the top of the panel
+ * body as a banner and is toggled by the page-driver sync.
+ *
+ * The `/files` URL is built from the PR ref (owner/repo/number) against the
+ * current page origin, not from PR content, so nothing attacker-controlled
+ * reaches the navigation. Rendered via the safe `makeEl`/`makeButton` helpers.
  */
-function makePageHint(
+function makeFilesChangedCta(
   doc: Document,
   body: HTMLElement,
+  pr: PullRequestRef,
+  win: Window | undefined,
 ): { setVisible(visible: boolean): void } {
-  const el = doc.createElement('p');
-  el.setAttribute('part', 'page-hint');
-  el.setAttribute('class', 'prnr-page-hint');
-  el.textContent = 'Open the “Files changed” tab to follow each chunk on the page.';
-  el.setAttribute('hidden', '');
+  const banner = makeEl(doc, 'div', {
+    className: 'prnr-page-cta',
+    attrs: { part: 'files-cta', hidden: '' },
+  });
+  banner.appendChild(
+    makeEl(doc, 'p', {
+      className: 'prnr-page-cta-text',
+      text: 'PR Pilot follows the code on the “Files changed” view. Open it to walk each chunk on the page.',
+    }),
+  );
+
+  const origin = win?.location?.origin ?? 'https://github.com';
+  const filesUrl = `${origin}/${pr.owner}/${pr.repo}/pull/${pr.number}/files`;
+  banner.appendChild(
+    makeButton(doc, {
+      text: 'Go to Files changed →',
+      action: 'goto-files',
+      className: 'prnr-btn prnr-btn-goto-files',
+      onClick: () => {
+        // Remember this PR so the overlay re-mounts on the Files view even when
+        // auto-open is off (GitHub navigates Conversation → Files via Turbo).
+        forcedPrs.add(prKey(pr));
+        // A real navigation (not a redirect on load): only fires on click.
+        win?.location?.assign?.(filesUrl);
+      },
+    }),
+  );
+
   // Insert as the first child of the body so it reads as a banner.
-  if (body.firstChild) body.insertBefore(el, body.firstChild);
-  else body.appendChild(el);
+  if (body.firstChild) body.insertBefore(banner, body.firstChild);
+  else body.appendChild(banner);
   return {
     setVisible(visible: boolean): void {
-      if (visible) el.removeAttribute('hidden');
-      else el.setAttribute('hidden', '');
+      if (visible) banner.removeAttribute('hidden');
+      else banner.setAttribute('hidden', '');
     },
   };
 }
@@ -410,20 +445,47 @@ function attachShadow(host: Element): ShadowRoot {
 }
 
 /**
+ * PRs the reviewer has explicitly opened this session (via the popup's "Open on
+ * this pull request", or by clicking through PR Pilot's own "Files changed"
+ * button). Membership makes subsequent auto-triggers for that PR mount even when
+ * the auto-open preference is off, so a manual open survives GitHub's in-page
+ * Turbo navigations (Conversation ↔ Files changed) without re-clicking. Reset on
+ * a full page reload — exactly the boundary where auto-open should govern again.
+ */
+const forcedPrs = new Set<string>();
+
+/**
  * Mount the overlay for the current page if it is a PR view and not already
  * mounted for that PR. Fetches the manifest from the SW and hands it to
  * {@link renderManifest}. Returns `true` if a (re)mount happened, `false` if it
- * was a no-op (not a PR page, or already mounted for this PR — de-dupe).
+ * was a no-op (not a PR page, already mounted for this PR — de-dupe, or the
+ * auto-open preference is off and this mount wasn't forced).
+ *
+ * `opts.force` bypasses the auto-open preference (the popup's manual open); a PR
+ * opened that way is remembered in {@link forcedPrs} so its later auto-triggers
+ * also mount.
  */
 export async function mountOverlay(
   ctx: { location: Location; document: Document } = { location, document },
   messenger: ContentMessenger = defaultMessenger(),
   verdictMessenger: VerdictMessenger = defaultVerdictMessenger(),
+  opts: { force?: boolean } = {},
 ): Promise<boolean> {
   const coords = detectCoordinates(ctx.location, ctx.document);
   if (!coords) return false;
 
-  const root = ensureOverlayHost(ctx.document, prKey(coords));
+  const key = prKey(coords);
+  const forced = opts.force === true || forcedPrs.has(key);
+  if (!forced) {
+    // Auto-trigger (page load / Turbo nav): honor the auto-open preference. When
+    // it's off, stay dormant until the user opens the overlay from the popup.
+    const autoOpen = await loadAutoOpenEnabled(browser.storage.local as unknown as ClientIdStorage);
+    if (!autoOpen) return false;
+  } else if (opts.force) {
+    forcedPrs.add(key); // remember an explicit open so later auto-triggers mount
+  }
+
+  const root = ensureOverlayHost(ctx.document, key);
   if (!root) return false; // de-duped: already mounted for this PR
 
   renderStatus(root, 'Analyzing this pull request…');
@@ -506,7 +568,23 @@ export function installMountLifecycle(
   };
 }
 
+/**
+ * Listen for the popup's "Open on this pull request" command (delivered to this
+ * tab via `chrome.tabs.sendMessage`) and force-mount the overlay, bypassing the
+ * auto-open preference. Registered once at content-script startup. Returns a
+ * disposer (used by tests); the real content script never disposes it.
+ */
+export function installOpenOverlayListener(): () => void {
+  const listener = (message: unknown): void => {
+    if (!isOpenOverlayRequest(message)) return;
+    void mountOverlay(undefined, undefined, undefined, { force: true });
+  };
+  browser.runtime.onMessage.addListener(listener);
+  return () => browser.runtime.onMessage.removeListener(listener);
+}
+
 // Bootstrap when running as a real content script (no-op under Node/tests).
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   installMountLifecycle();
+  installOpenOverlayListener();
 }

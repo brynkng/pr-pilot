@@ -163,12 +163,22 @@ const OVERLAY_CSS = `
 }
 .prnr-panel-body ul, .prnr-panel-body ol { list-style: none; }
 
-.prnr-page-hint {
-  margin: 0 0 10px; padding: 7px 10px; border-radius: 6px; font-size: 12px;
+/* "Files changed" call-to-action banner (shown on the PR overview, where there's
+   no diff to drive). Message + a button that navigates to the /files view — we
+   never redirect automatically. */
+.prnr-page-cta {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 8px;
+  margin: 0 0 10px; padding: 10px 12px; border-radius: 6px;
   background: var(--prnr-accent-soft); color: var(--prnr-accent);
   border: 1px solid var(--prnr-accent);
 }
-.prnr-page-hint[hidden] { display: none; }
+.prnr-page-cta[hidden] { display: none; }
+.prnr-page-cta-text { font-size: 12px; line-height: 1.45; }
+.prnr-btn-goto-files {
+  background: var(--prnr-accent); color: #fff; border-color: transparent;
+  font-weight: 600;
+}
+.prnr-btn-goto-files:hover { filter: brightness(1.05); border-color: transparent; }
 .prnr-reader { display: flex; flex-direction: column; gap: 12px; }
 .prnr-empty, .prnr-flow-empty { color: var(--prnr-muted); font-size: 13px; }
 
