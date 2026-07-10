@@ -97,35 +97,53 @@ export function orderIds(manifest: NarrativeManifest, mode: OrderMode): readonly
  *  - Noise chunks are always collected in manifest order (stable), regardless of
  *    where they appeared in the order list, so the collapsed pile is stable
  *    across an order toggle.
+ *
+ * Author-mode annotations (feat/author-mode-annotations U6, R8, AE2): a chunk
+ * with `important === true` is forced into `main` even when it carries a
+ * `noise` classification (excluded from the `noise` pile entirely), and
+ * important chunks are stable-sorted ahead of the rest WITHIN `main` —
+ * preserving relative order inside each group (important-first, then the
+ * existing causal/commit-derived order among the remainder unchanged).
  */
 export function projectManifest(manifest: NarrativeManifest, mode: OrderMode): ReaderProjection {
   const byId = indexById(manifest.chunks);
   const seen = new Set<string>();
 
   const main: ClassifiedChunk[] = [];
-  // Resolve the ordered ids into main-flow chunks (noise filtered out here).
+  // Resolve the ordered ids into main-flow chunks. An important chunk joins
+  // main even if classified noise (R8); a non-important noise chunk is still
+  // excluded here (collected into the noise pile below).
   for (const id of orderIds(manifest, mode)) {
     if (seen.has(id)) continue;
     const chunk = byId.get(id);
     if (!chunk) continue; // dangling id → skip
     seen.add(id);
-    if (!chunk.noise) main.push({ chunk, isNoise: false });
+    if (!chunk.noise || chunk.important === true) main.push({ chunk, isNoise: false });
   }
-  // Append any chunk the order list omitted, in manifest order (still skipping
-  // noise from the main flow).
+  // Append any chunk the order list omitted, in manifest order (same rule).
   for (const chunk of manifest.chunks) {
     if (seen.has(chunk.id)) continue;
     seen.add(chunk.id);
-    if (!chunk.noise) main.push({ chunk, isNoise: false });
+    if (!chunk.noise || chunk.important === true) main.push({ chunk, isNoise: false });
   }
 
-  // Noise pile: every noise chunk in manifest order (stable across toggles).
+  // Noise pile: every noise chunk NOT marked important, in manifest order
+  // (stable across toggles). An important+noise chunk is excluded here — it
+  // lives only in `main` (R8: importance overrides noise demotion).
   const noise: ClassifiedChunk[] = [];
   for (const chunk of manifest.chunks) {
-    if (chunk.noise) noise.push({ chunk, isNoise: true });
+    if (chunk.noise && chunk.important !== true) noise.push({ chunk, isNoise: true });
   }
 
-  return { main, noise };
+  // Important-first ordering (R7 ordering half): stable partition so
+  // important chunks sort ahead of the rest while preserving each group's
+  // relative order (the causal/commit-derived order among non-important
+  // chunks is untouched).
+  const important = main.filter((e) => e.chunk.important === true);
+  const rest = main.filter((e) => e.chunk.important !== true);
+  const orderedMain = important.length > 0 ? [...important, ...rest] : main;
+
+  return { main: orderedMain, noise };
 }
 
 /** A chunk's aggregate score, treating an absent score as `-Infinity` so */

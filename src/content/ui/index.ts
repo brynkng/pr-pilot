@@ -25,6 +25,7 @@ export {
 } from './verdicts.js';
 export type { VerdictMessenger, ReaderHandle } from './verdicts.js';
 export { renderRecap, RECAP_PART } from './recap.js';
+export { renderPrNote, PR_NOTE_PART } from './pr-note.js';
 export { ensureOverlayChrome, measureOverlayInsets, DOCKS } from './overlay.js';
 export type { Dock, OverlayInsets } from './overlay.js';
 export {

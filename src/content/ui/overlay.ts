@@ -287,6 +287,23 @@ const OVERLAY_CSS = `
 }
 .prnr-reveal:hover { background: var(--prnr-accent-soft); }
 .prnr-chunk-summary { font-size: 12px; margin-top: 6px; }
+
+/* ---- Author-mode importance + notes (feat/author-mode-annotations U7) --- */
+.prnr-important-marker {
+  font-size: 10px; font-weight: 700; letter-spacing: 0.02em;
+  color: var(--prnr-green); white-space: nowrap;
+}
+.prnr-important-why {
+  font-size: 12px; color: var(--prnr-green); margin-top: 6px;
+  display: flex; align-items: center; gap: 6px;
+}
+.prnr-chunk-note {
+  margin-top: 10px; padding: 8px 10px; border-radius: 6px;
+  background: var(--prnr-green-soft); border: 1px solid transparent;
+}
+.prnr-chunk-note-header { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+.prnr-chunk-note-label { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; }
+.prnr-chunk-note-text { font-size: 12px; white-space: pre-wrap; }
 .prnr-code {
   margin: 10px 0 0; padding: 8px 10px; border-radius: 6px;
   background: #0d1117; border: 1px solid var(--prnr-border);
@@ -414,6 +431,15 @@ const OVERLAY_CSS = `
 .prnr-recap-carried, .prnr-recap-stale-lead { font-size: 12px; color: var(--prnr-muted); }
 .prnr-recap-stale-list { margin-top: 4px; padding-left: 12px; }
 .prnr-recap-stale-item { font-size: 12px; }
+
+/* ---- Whole-PR author note banner (feat/author-mode-annotations U8) ------ */
+.prnr-pr-note {
+  border: 1px solid transparent; border-radius: 8px; padding: 10px 12px;
+  background: var(--prnr-green-soft); margin-bottom: 10px;
+}
+.prnr-pr-note-header { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+.prnr-pr-note-heading { font-size: 12px; font-weight: 600; }
+.prnr-pr-note-text { font-size: 12px; white-space: pre-wrap; }
 `;
 
 /** The DOM Window for `doc`, if available (content script has one; the stub does not). */

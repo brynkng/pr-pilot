@@ -191,6 +191,61 @@ function hasDecisionContent(decision: DecisionNode | undefined): decision is Dec
   );
 }
 
+/**
+ * Author-mode importance marker (feat/author-mode-annotations U7, R9): shown
+ * in the chunk card's meta line when `chunk.important`. A fixed label (never
+ * attacker content) plus an authored provenance badge, so the reviewer sees
+ * both the star affordance and the standard Authored badge styling.
+ */
+function importanceMarker(doc: MinimalDocument): El {
+  return makeEl(doc, 'span', {
+    text: '★ Author: important',
+    className: 'prnr-important-marker',
+    attrs: { part: 'importance-marker', 'data-authored': 'true' },
+  });
+}
+
+/**
+ * Author-mode "why" row (U7, R9): a fixed explanatory sentence stating the
+ * chunk is above the line by author judgment. Distinct from
+ * `renderWhyPanel`'s structural signal rows — this is authored, not ranked.
+ * The chunk's freeform note (when present) renders separately via
+ * {@link chunkNoteBlock}, regardless of importance.
+ */
+function importanceWhyRow(doc: MinimalDocument): El {
+  const row = makeEl(doc, 'div', {
+    className: 'prnr-important-why',
+    attrs: { part: 'importance-why' },
+  });
+  append(
+    row,
+    makeEl(doc, 'span', {
+      text: 'Marked important by the author.',
+      className: 'prnr-important-why-text',
+    }),
+  );
+  return row;
+}
+
+/**
+ * Render a chunk's freeform author note (U7, R10/R12): distinct from the
+ * structured `decisionSection` — no chosen/rationale scaffolding, just the
+ * author's prose plus an authored badge. `note` is attacker-controlled PR/
+ * author content, rendered exclusively via `textContent`.
+ */
+export function chunkNoteBlock(doc: MinimalDocument, note: string): El {
+  const block = makeEl(doc, 'section', { className: 'prnr-chunk-note', attrs: { part: 'chunk-note' } });
+  const header = makeEl(doc, 'header', { className: 'prnr-chunk-note-header' });
+  append(
+    header,
+    makeEl(doc, 'span', { text: 'Note', className: 'prnr-chunk-note-label' }),
+    provenanceBadge(doc, 'authored'),
+  );
+  append(block, header);
+  append(block, makeEl(doc, 'p', { text: note, className: 'prnr-chunk-note-text' }));
+  return block;
+}
+
 /** One "Label: value" row. `label` is a fixed string; `text` is PR-derived (textContent). */
 function labeledRow(doc: MinimalDocument, label: string, text: string, part: string): El {
   const row = makeEl(doc, 'p', { className: 'prnr-decision-row', attrs: { part } });
@@ -300,6 +355,9 @@ export function renderChunkCard(
   if (chunk.score !== undefined) {
     append(meta, makeEl(doc, 'span', { text: `score ${chunk.score}`, className: 'prnr-chunk-score' }));
   }
+  // Author-mode importance marker (U7, R9): authored, above-the-line signal
+  // distinct from the structural score/provenance already in the meta line.
+  if (chunk.important === true) append(meta, importanceMarker(doc));
   append(card, meta);
 
   // Header: title only (provenance moved to the meta line above).
@@ -341,9 +399,19 @@ export function renderChunkCard(
     append(card, makeEl(doc, 'p', { text: chunk.summary, className: 'prnr-chunk-summary' }));
   }
 
+  // Author-mode "why above the line" row (U7, R9) — only for important chunks.
+  if (chunk.important === true) append(card, importanceWhyRow(doc));
+
   // Decision section (U5, R6/M7) — omitted cleanly for structural-only chunks.
   const decision = decisionSection(doc, chunk.decision);
   if (decision !== undefined) append(card, decision);
+
+  // Author-mode freeform note (U7, R10/R12): distinct from the structured
+  // decision above — renders independently of `important`/`decision`, so a
+  // note-only chunk shows just the note (no empty decision scaffolding).
+  if (chunk.note !== undefined && chunk.note.length > 0) {
+    append(card, chunkNoteBlock(doc, chunk.note));
+  }
 
   // Inline code (R11): the chunk's actual source, syntax-highlighted, so the
   // reviewer sees the change itself — not just metadata. `renderHighlightedCode`

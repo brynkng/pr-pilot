@@ -46,6 +46,7 @@ import {
   mountBudget,
   makeVerdictMessenger,
   renderRecap,
+  renderPrNote,
   ensureOverlayChrome,
   measureOverlayInsets,
   type ReaderHandle,
@@ -163,6 +164,12 @@ export function renderManifest(
   const doc = container.ownerDocument ?? document;
   // Mount inside the visible, draggable/dockable panel (not the bare host).
   const body = ensureOverlayChrome(container, doc);
+
+  // Whole-PR author note banner (feat/author-mode-annotations U8, R11/R12):
+  // rendered first (above the re-entry recap), distinct `part` from `recap`.
+  // `renderPrNote` returns undefined when there is no note, so nothing mounts.
+  const prNotePanel = renderPrNote(doc, manifest.note);
+  if (prNotePanel) body.appendChild(prNotePanel);
 
   // Re-entry recap (U8/R13): a short "since your last look" summary above the
   // reader, shown only when prior verdicts existed. `renderRecap` returns
