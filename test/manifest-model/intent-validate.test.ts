@@ -166,6 +166,68 @@ describe('parseIntentFile', () => {
   });
 });
 
+describe('validateIntentFile — author-mode annotations (importance + notes)', () => {
+  it('validates important: true + note on an entry, values preserved', () => {
+    const fixture = validFixture();
+    fixture.entries[0]!.important = true;
+    fixture.entries[0]!.note = 'This is the actual point of the PR.';
+    const result = validateIntentFile(fixture);
+    expect(result.valid).toBe(true);
+    if (result.valid) {
+      expect(result.intent.entries[0]?.important).toBe(true);
+      expect(result.intent.entries[0]?.note).toBe('This is the actual point of the PR.');
+    }
+  });
+
+  it('validates a root-level note string, preserved', () => {
+    const fixture = validFixture();
+    fixture.note = 'Ignore the test churn; the real fix is in the follow-up.';
+    const result = validateIntentFile(fixture);
+    expect(result.valid).toBe(true);
+    if (result.valid) {
+      expect(result.intent.note).toBe('Ignore the test churn; the real fix is in the follow-up.');
+    }
+  });
+
+  it('rejects important as a non-boolean (e.g. the string "yes")', () => {
+    const fixture = validFixture() as unknown as Record<string, unknown>;
+    (fixture['entries'] as Record<string, unknown>[])[0]!['important'] = 'yes';
+    const result = validateIntentFile(fixture);
+    expect(result.valid).toBe(false);
+    expect(result.issues.some((i) => i.path === 'entries[0].important')).toBe(true);
+  });
+
+  it('rejects note: 42 on an entry and on root, with correct issue paths', () => {
+    const entryFixture = validFixture() as unknown as Record<string, unknown>;
+    (entryFixture['entries'] as Record<string, unknown>[])[0]!['note'] = 42;
+    const entryResult = validateIntentFile(entryFixture);
+    expect(entryResult.valid).toBe(false);
+    expect(entryResult.issues.some((i) => i.path === 'entries[0].note')).toBe(true);
+
+    const rootFixture = validFixture() as unknown as Record<string, unknown>;
+    rootFixture['note'] = 42;
+    const rootResult = validateIntentFile(rootFixture);
+    expect(rootResult.valid).toBe(false);
+    expect(rootResult.issues.some((i) => i.path === 'note')).toBe(true);
+  });
+
+  it('tolerates an unknown extra field alongside the new fields', () => {
+    const fixture = validFixture() as unknown as Record<string, unknown>;
+    (fixture['entries'] as Record<string, unknown>[])[0]!['important'] = true;
+    (fixture['entries'] as Record<string, unknown>[])[0]!['note'] = 'a note';
+    (fixture['entries'] as Record<string, unknown>[])[0]!['somethingUnknown'] = 'ride along';
+    fixture['note'] = 'root note';
+    fixture['alsoUnknown'] = { nested: true };
+    const result = validateIntentFile(fixture);
+    expect(result.valid).toBe(true);
+  });
+
+  it('still degrades to valid: false on malformed JSON, never throws (regression)', () => {
+    expect(() => parseIntentFile('{ this is not valid json')).not.toThrow();
+    expect(parseIntentFile('{ this is not valid json').valid).toBe(false);
+  });
+});
+
 describe('branchToSlug / intentFilePath', () => {
   it('lowercases and collapses non-alphanumeric runs to a single dash', () => {
     expect(branchToSlug('feat/narrative-mode2-intent')).toBe('feat-narrative-mode2-intent');

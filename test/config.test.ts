@@ -23,6 +23,9 @@ import {
   AUTO_OPEN_ENABLED_STORAGE_KEY,
   loadAutoOpenEnabled,
   saveAutoOpenEnabled,
+  authorModeStorageKey,
+  loadAuthorModeEdits,
+  saveAuthorModeEdits,
 } from '../src/config.js';
 
 /** A tiny in-memory storage area satisfying the config storage surface. */
@@ -169,5 +172,44 @@ describe('history-signals preference', () => {
     const storage = new MemStorage();
     await storage.set({ [HISTORY_SIGNALS_ENABLED_STORAGE_KEY]: 'yes' });
     expect(await loadHistorySignalsEnabled(storage)).toBe(false);
+  });
+});
+
+describe('authorModeStorageKey / loadAuthorModeEdits / saveAuthorModeEdits (feat/author-mode-annotations U10)', () => {
+  const pr = { owner: 'octocat', repo: 'hello-world', number: 42 };
+
+  it('keys the storage entry by PR identity', () => {
+    expect(authorModeStorageKey(pr)).toBe('authorMode.edits.octocat/hello-world/42');
+  });
+
+  it('defaults to an empty edit set when unset', async () => {
+    const storage = new MemStorage();
+    expect(await loadAuthorModeEdits(pr, storage)).toEqual({ chunks: {} });
+  });
+
+  it('round-trips a saved edit set', async () => {
+    const storage = new MemStorage();
+    await saveAuthorModeEdits(pr, { prNote: 'note', chunks: { a: { important: true, note: 'aside' } } }, storage);
+    expect(await loadAuthorModeEdits(pr, storage)).toEqual({
+      prNote: 'note',
+      chunks: { a: { important: true, note: 'aside' } },
+    });
+  });
+
+  it('defensively normalizes a malformed stored value rather than throwing', async () => {
+    const storage = new MemStorage();
+    await storage.set({
+      [authorModeStorageKey(pr)]: { prNote: 42, chunks: { a: { important: 'yes', note: 7 }, b: 'not an object' } },
+    });
+    expect(await loadAuthorModeEdits(pr, storage)).toEqual({ chunks: { a: {} } });
+  });
+
+  it('falls back to an empty edit set when storage is unreadable', async () => {
+    const throwing = {
+      async get(): Promise<Record<string, unknown>> {
+        throw new Error('unavailable');
+      },
+    };
+    expect(await loadAuthorModeEdits(pr, throwing)).toEqual({ chunks: {} });
   });
 });
