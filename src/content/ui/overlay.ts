@@ -287,6 +287,23 @@ const OVERLAY_CSS = `
 }
 .prnr-reveal:hover { background: var(--prnr-accent-soft); }
 .prnr-chunk-summary { font-size: 12px; margin-top: 6px; }
+
+/* ---- Author-mode importance + notes (feat/author-mode-annotations U7) --- */
+.prnr-important-marker {
+  font-size: 10px; font-weight: 700; letter-spacing: 0.02em;
+  color: var(--prnr-green); white-space: nowrap;
+}
+.prnr-important-why {
+  font-size: 12px; color: var(--prnr-green); margin-top: 6px;
+  display: flex; align-items: center; gap: 6px;
+}
+.prnr-chunk-note {
+  margin-top: 10px; padding: 8px 10px; border-radius: 6px;
+  background: var(--prnr-green-soft); border: 1px solid transparent;
+}
+.prnr-chunk-note-header { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+.prnr-chunk-note-label { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; }
+.prnr-chunk-note-text { font-size: 12px; white-space: pre-wrap; }
 .prnr-code {
   margin: 10px 0 0; padding: 8px 10px; border-radius: 6px;
   background: #0d1117; border: 1px solid var(--prnr-border);
@@ -394,6 +411,27 @@ const OVERLAY_CSS = `
 .prnr-budget-active { color: var(--prnr-accent); border-color: var(--prnr-accent); font-weight: 600; }
 .prnr-budget-value { font-weight: 600; font-variant-numeric: tabular-nums; }
 
+/* ---- Author mode (feat/author-mode-annotations U10) — visually distinct
+   from the reviewer experience (R15): amber accent, never the reviewer's
+   green Authored badge styling. ---------------------------------------- */
+.prnr-author-mode { font-size: 12px; margin-bottom: 8px; }
+.prnr-author-toggle { border-color: var(--prnr-amber); color: var(--prnr-amber); }
+.prnr-author-toggle-on { background: var(--prnr-amber-soft); font-weight: 700; }
+.prnr-author-mode-on {
+  padding: 8px 10px; border: 1px dashed var(--prnr-amber); border-radius: 6px;
+  background: var(--prnr-amber-soft);
+}
+.prnr-author-field { margin-top: 8px; }
+.prnr-author-label { display: block; font-size: 11px; font-weight: 600; color: var(--prnr-amber); margin-bottom: 3px; }
+.prnr-author-textarea {
+  font: inherit; font-size: 12px; width: 100%; box-sizing: border-box;
+  border: 1px solid var(--prnr-amber); border-radius: 6px; padding: 6px 8px;
+  background: var(--prnr-panel-bg); color: inherit; resize: vertical;
+}
+.prnr-author-chunk { margin-top: 10px; padding-top: 8px; border-top: 1px dashed var(--prnr-amber); }
+.prnr-author-checkbox-row { display: flex; align-items: center; gap: 6px; font-size: 12px; margin-bottom: 6px; }
+.prnr-author-export { margin-top: 10px; border-color: var(--prnr-amber); color: var(--prnr-amber); font-weight: 600; }
+
 /* ---- Verdicts ----------------------------------------------------------- */
 .prnr-verdicts { margin-top: 6px; }
 .prnr-verdicts-heading { font-size: 12px; font-weight: 600; margin-bottom: 6px; }
@@ -414,6 +452,15 @@ const OVERLAY_CSS = `
 .prnr-recap-carried, .prnr-recap-stale-lead { font-size: 12px; color: var(--prnr-muted); }
 .prnr-recap-stale-list { margin-top: 4px; padding-left: 12px; }
 .prnr-recap-stale-item { font-size: 12px; }
+
+/* ---- Whole-PR author note banner (feat/author-mode-annotations U8) ------ */
+.prnr-pr-note {
+  border: 1px solid transparent; border-radius: 8px; padding: 10px 12px;
+  background: var(--prnr-green-soft); margin-bottom: 10px;
+}
+.prnr-pr-note-header { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+.prnr-pr-note-heading { font-size: 12px; font-weight: 600; }
+.prnr-pr-note-text { font-size: 12px; white-space: pre-wrap; }
 `;
 
 /** The DOM Window for `doc`, if available (content script has one; the stub does not). */

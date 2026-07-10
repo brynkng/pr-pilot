@@ -25,6 +25,7 @@ export {
 } from './verdicts.js';
 export type { VerdictMessenger, ReaderHandle } from './verdicts.js';
 export { renderRecap, RECAP_PART } from './recap.js';
+export { renderPrNote, PR_NOTE_PART } from './pr-note.js';
 export { ensureOverlayChrome, measureOverlayInsets, DOCKS } from './overlay.js';
 export type { Dock, OverlayInsets } from './overlay.js';
 export {
@@ -37,3 +38,16 @@ export {
   DEFAULT_MINUTES_PER_CHUNK,
 } from './budget.js';
 export type { Budget, BudgetPlan, BudgetedChunk, BudgetOptions } from './budget.js';
+export {
+  mountAuthorMode,
+  applyAuthorModeEdits,
+  buildIntentFileFromEdits,
+  reconcileIntentFiles,
+  AuthorModeController,
+  AUTHOR_MODE_PART,
+} from './author-mode.js';
+export type {
+  AuthorModeReaderHandle,
+  AuthorModeStorage,
+  MountAuthorModeOptions,
+} from './author-mode.js';

@@ -218,6 +218,101 @@ export async function saveSpotlightEnabled(
 }
 
 /**
+ * A local (unexported) author-mode annotation for a single chunk
+ * (feat/author-mode-annotations U10, R14). Both fields optional/independent —
+ * an author can set just importance, just a note, or both.
+ */
+export interface AuthorModeChunkEdit {
+  important?: boolean;
+  note?: string;
+}
+
+/**
+ * The full set of local, unexported author-mode edits for one PR view
+ * (feat/author-mode-annotations U10, R14): a whole-PR note plus a per-chunk
+ * edit map, keyed by chunk id. Persisted to `chrome.storage.local` (never the
+ * repo — the content script cannot write it, KTD1/KTD2) until the author
+ * exports (U11).
+ */
+export interface AuthorModeEdits {
+  prNote?: string;
+  chunks: Record<string, AuthorModeChunkEdit>;
+}
+
+/** Prefix for the per-PR author-mode edits storage key. */
+export const AUTHOR_MODE_EDITS_STORAGE_PREFIX = 'authorMode.edits.' as const;
+
+/**
+ * The storage key for one PR's local author-mode edits, keyed by PR identity
+ * (owner/repo/number — the coordinates reliably available to the content
+ * script; see `manifest.pr`). Mirrors the spotlight-pref key-naming style.
+ */
+export function authorModeStorageKey(pr: { owner: string; repo: string; number: number }): string {
+  return `${AUTHOR_MODE_EDITS_STORAGE_PREFIX}${pr.owner}/${pr.repo}/${pr.number}`;
+}
+
+/** True if `v` looks like a valid, storable {@link AuthorModeChunkEdit}. */
+function isChunkEdit(v: unknown): v is AuthorModeChunkEdit {
+  return typeof v === 'object' && v !== null;
+}
+
+/** Defensively narrow a loaded storage value into a well-formed {@link AuthorModeEdits}. */
+function normalizeAuthorModeEdits(value: unknown): AuthorModeEdits {
+  if (typeof value !== 'object' || value === null) return { chunks: {} };
+  const record = value as Record<string, unknown>;
+  const out: AuthorModeEdits = { chunks: {} };
+  if (typeof record['prNote'] === 'string') out.prNote = record['prNote'];
+  const chunks = record['chunks'];
+  if (typeof chunks === 'object' && chunks !== null) {
+    for (const [id, edit] of Object.entries(chunks as Record<string, unknown>)) {
+      if (!isChunkEdit(edit)) continue;
+      const e: AuthorModeChunkEdit = {};
+      if (typeof edit.important === 'boolean') e.important = edit.important;
+      if (typeof edit.note === 'string') e.note = edit.note;
+      out.chunks[id] = e;
+    }
+  }
+  return out;
+}
+
+/**
+ * Load the persisted local author-mode edits for a PR (feat/author-mode-
+ * annotations U10). Defaults to an empty edit set when unset or storage is
+ * unreadable — author mode simply starts with nothing annotated yet.
+ * @param pr PR identity (owner/repo/number).
+ * @param storage Storage area to read from. Injectable for tests.
+ */
+export async function loadAuthorModeEdits(
+  pr: { owner: string; repo: string; number: number },
+  storage: ClientIdStorage,
+): Promise<AuthorModeEdits> {
+  try {
+    const key = authorModeStorageKey(pr);
+    const record = await storage.get(key);
+    return normalizeAuthorModeEdits(record[key]);
+  } catch {
+    return { chunks: {} };
+  }
+}
+
+/**
+ * Persist the local author-mode edits for a PR. Overwrites the whole set for
+ * that PR (the controller owns the full in-memory map and writes it back
+ * atomically on every change — small enough per PR that partial diffing isn't
+ * warranted).
+ * @param pr PR identity (owner/repo/number).
+ * @param edits The edits to persist.
+ * @param storage Storage area to write to. Injectable for tests.
+ */
+export async function saveAuthorModeEdits(
+  pr: { owner: string; repo: string; number: number },
+  edits: AuthorModeEdits,
+  storage: { set(items: Record<string, unknown>): Promise<void> },
+): Promise<void> {
+  await storage.set({ [authorModeStorageKey(pr)]: edits });
+}
+
+/**
  * Storage key for the opt-in "history signals" preference — whether ranking
  * enriches chunks with per-file git-history heuristics (change-frequency /
  * hotspot, bus-factor, first-time-author, revert history). Default OFF: it

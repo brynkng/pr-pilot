@@ -66,6 +66,8 @@ import { loadHistorySignalsEnabled, resolveAppSlug, resolveClientId } from '../c
 import { loadReviewState, saveReviewState } from '../storage/state.js';
 import type { NarrativeManifest, ReviewVerdict } from '../manifest-model/schema.js';
 import type { AnalysisInput } from '../analysis/types.js';
+import { parseIntentFile } from '../manifest-model/intent-validate.js';
+import type { IntentFile } from '../manifest-model/intent.js';
 
 /**
  * Fetch a PR's raw inputs and analyze them into a manifest. Split out (and
@@ -136,10 +138,24 @@ export interface DeviceFlowDeps {
   pendingCodeStorage: PendingCodeStorage;
 }
 
+/**
+ * The result of {@link buildManifest}: the analyzed manifest, plus (R6,
+ * feat/author-mode-annotations) the SAME committed intent file the SW fetched
+ * and forwarded to offscreen analysis, parsed + validated, so the caller can
+ * carry it to the content script for the author-mode export reconcile
+ * ({@link GetManifestResponse.intentFile}). `intentFile` is omitted when no
+ * `docs/intent/<branch>.json` was found for this PR, or it failed validation
+ * — never thrown (KTD-M4's tolerant posture, applied here too).
+ */
+export interface BuildManifestResult {
+  manifest: NarrativeManifest;
+  intentFile?: IntentFile;
+}
+
 export async function buildManifest(
   coordinates: PrCoordinates,
   deps: SwDeps,
-): Promise<NarrativeManifest> {
+): Promise<BuildManifestResult> {
   const client = deps.createClient();
   const includeHistory = await loadHistorySignalsEnabled(
     browser.storage.local as unknown as { get(k: string): Promise<Record<string, unknown>> },
@@ -152,7 +168,16 @@ export async function buildManifest(
     { includeHistory },
   );
   const input = raw satisfies AnalysisInput;
-  return deps.analyze(input);
+  const manifest = await deps.analyze(input);
+  const result: BuildManifestResult = { manifest };
+  if (raw.intent !== undefined) {
+    const parsed = parseIntentFile(raw.intent);
+    // Malformed/invalid intent: omit rather than surface a broken file to the
+    // content script — the SAME degrade-gracefully posture `offscreen/index.ts`
+    // already applies when merging it onto chunks.
+    if (parsed.valid) result.intentFile = parsed.intent;
+  }
+  return result;
 }
 
 /** Resolve the effective GitHub App client id from the real storage area. */
@@ -438,8 +463,8 @@ export async function handleRequest(
     switch (request.type) {
       case 'pr-pilot/get-manifest': {
         try {
-          const manifest = await buildManifest(request.coordinates, deps);
-          return { ok: true, manifest };
+          const { manifest, intentFile } = await buildManifest(request.coordinates, deps);
+          return intentFile !== undefined ? { ok: true, manifest, intentFile } : { ok: true, manifest };
         } catch (err) {
           // Install-gating (U3.1): a user-to-server token that reaches a repo the
           // GitHub App does not cover fails in one of two ways — a 403 "not

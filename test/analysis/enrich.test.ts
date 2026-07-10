@@ -206,6 +206,71 @@ describe('enrichWithIntent — anchoring + merge', () => {
     expect(run1).toEqual(run2);
   });
 
+  describe('author-mode annotations (importance + notes, U3)', () => {
+    it('Covers AE3. merges important + note onto a chunk, retaining a pre-existing decision from another entry on the same anchor', () => {
+      const chunkA = baseChunk({ id: 'a', path: 'src/render/Scene.tsx', title: 'Scene', score: 4 });
+      const intent = baseIntent({
+        entries: [
+          {
+            anchor: { path: 'src/render/Scene.tsx' },
+            decision: { chosen: 'Use a fiber-based renderer' },
+          },
+          {
+            anchor: { path: 'src/render/Scene.tsx' },
+            important: true,
+            note: 'This is the actual point of the PR.',
+          },
+        ],
+      });
+
+      const merged = enrichWithIntent([chunkA], intent)[0]!;
+      expect(merged.important).toBe(true);
+      expect(merged.note).toBe('This is the actual point of the PR.');
+      expect(merged.provenance).toBe('authored');
+      // The decision from the first entry on the same anchor is retained.
+      expect(merged.decision?.chosen).toBe('Use a fiber-based renderer');
+    });
+
+    it('does not let an authored entry overwrite score or noise (structural-fact guard holds)', () => {
+      const chunkA = baseChunk({ id: 'a', path: 'src/x.ts', score: 12 });
+      const noisy: Chunk = {
+        ...chunkA,
+        noise: { kind: 'generated', reason: 'lockfile churn', provenance: 'structural' },
+      };
+      const intent = baseIntent({
+        entries: [{ anchor: { path: 'src/x.ts' }, important: true, note: 'ignore this' }],
+      });
+
+      const merged = enrichWithIntent([noisy], intent)[0]!;
+      expect(merged.important).toBe(true);
+      expect(merged.score).toBe(12);
+      expect(merged.noise?.kind).toBe('generated');
+      expect(merged.noise?.reason).toBe('lockfile churn');
+    });
+
+    it('merges an entry with only note (no important) — note set, important undefined', () => {
+      const chunkA = baseChunk({ id: 'a', path: 'src/x.ts' });
+      const intent = baseIntent({
+        entries: [{ anchor: { path: 'src/x.ts' }, note: 'just an aside' }],
+      });
+
+      const merged = enrichWithIntent([chunkA], intent)[0]!;
+      expect(merged.note).toBe('just an aside');
+      expect(merged.important).toBeUndefined();
+    });
+
+    it('an entry whose anchor path is absent from the diff lands in issues; no chunk mutated', () => {
+      const chunkA = baseChunk({ id: 'a', path: 'src/x.ts' });
+      const intent = baseIntent({
+        entries: [{ anchor: { path: 'src/does-not-exist.ts' }, important: true, note: 'ghost' }],
+      });
+
+      const { chunks, issues } = enrichWithIntentDetailed([chunkA], intent);
+      expect(chunks).toEqual([chunkA]);
+      expect(issues).toHaveLength(1);
+    });
+  });
+
   it('a chunk with unknown line range (no patch) never wins a line-overlap match but can still win by symbol', () => {
     const noLineChunk = baseChunk({ id: 'nolines', path: 'src/binary.ts', title: 'src/binary.ts' });
     const intent = baseIntent({

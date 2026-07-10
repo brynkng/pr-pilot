@@ -14,6 +14,28 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 // set; mock it (inject tests always inject their own messenger, so the mock's
 // runtime.sendMessage is never exercised here).
 vi.mock('webextension-polyfill', () => import('../_polyfill-mock.js'));
+// R6 wiring test hook (feat/author-mode-annotations): wrap the REAL
+// `mountAuthorMode` so the exact options `inject.ts` builds (in particular
+// `resolveExistingIntent`/`resolveCapturedAgainst`) are captured for direct
+// assertion, while every other export of `./ui/index.js` — including the
+// mounting behavior of `mountAuthorMode` itself — is untouched (delegates to
+// the real implementation). `vi.hoisted` is required because `vi.mock`
+// factories are hoisted above imports.
+const authorModeCapture = vi.hoisted(() => ({
+  calls: [] as Array<Parameters<typeof import('../../src/content/ui/author-mode.js').mountAuthorMode>[4]>,
+}));
+vi.mock('../../src/content/ui/index.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/content/ui/index.js')>();
+  return {
+    ...actual,
+    mountAuthorMode: (
+      ...args: Parameters<typeof actual.mountAuthorMode>
+    ): ReturnType<typeof actual.mountAuthorMode> => {
+      authorModeCapture.calls.push(args[4]);
+      return actual.mountAuthorMode(...args);
+    },
+  };
+});
 import {
   OVERLAY_HOST_ID,
   attachVerdictSync,
@@ -29,6 +51,8 @@ import {
 import type { GetManifestResponse, GetReviewStateResponse } from '../../src/background/messages.js';
 import type { NarrativeManifest } from '../../src/manifest-model/schema.js';
 import { VERDICT_PANEL_PART, type VerdictMessenger } from '../../src/content/ui/verdicts.js';
+import { buildIntentFileFromEdits, reconcileIntentFiles } from '../../src/content/ui/author-mode.js';
+import type { IntentFile } from '../../src/manifest-model/intent.js';
 import { AUTO_OPEN_ENABLED_STORAGE_KEY } from '../../src/config.js';
 import { FakeStorageArea, installChromeStorage, uninstallChrome } from '../background/github/helpers.js';
 import { FakeDocument, FakeWindow, type FakeElement, type FakeShadowRoot } from './_dom.js';
@@ -185,6 +209,126 @@ describe('renderManifest (U6 Reader UI seam)', () => {
     expect(btn).toHaveLength(1);
     expect(btn[0]!.collectText()).toContain('Files changed');
   });
+
+  it('mounts the whole-PR author-note banner when manifest.note is present (U8)', () => {
+    const doc = new FakeDocument();
+    const host = doc.createElement('div');
+    const root = host.attachShadow({ mode: 'open' }) as unknown as FakeShadowRoot;
+
+    renderManifest(root as unknown as ShadowRoot, { ...manifest(), note: 'Ignore the test churn.' });
+    const banner = findByAttr(root as unknown as FakeElement, 'part', 'pr-note');
+    expect(banner).toHaveLength(1);
+    expect(root.collectText()).toContain('Ignore the test churn.');
+  });
+
+  it('mounts no PR-note banner when manifest.note is absent', () => {
+    const doc = new FakeDocument();
+    const host = doc.createElement('div');
+    const root = host.attachShadow({ mode: 'open' }) as unknown as FakeShadowRoot;
+
+    renderManifest(root as unknown as ShadowRoot, manifest());
+    expect(findByAttr(root as unknown as FakeElement, 'part', 'pr-note')).toHaveLength(0);
+  });
+});
+
+describe('renderManifest — R6 two-writer reconcile wiring (feat/author-mode-annotations)', () => {
+  /**
+   * These exercise the ACTUAL closures `renderManifest` builds and hands to
+   * `mountAuthorMode` (captured via the `../../src/content/ui/index.js` mock
+   * above) — not a reimplementation — so the SW→content `intentFile` plumbing
+   * is proven end-to-end: `resolveExistingIntent()` returns exactly the
+   * `existingIntent` `renderManifest` was called with (which `mountOverlay`
+   * threads from `response.intentFile`).
+   */
+  const CAPTURED_AGAINST = { owner: 'octocat', repo: 'hello-world', baseSha: 'base', headSha: 'a'.repeat(40) };
+
+  function skillIntent(): IntentFile {
+    return {
+      schemaVersion: 1,
+      capturedAgainst: CAPTURED_AGAINST,
+      entries: [
+        { anchor: { path: 'src/index.ts' }, decision: { chosen: 'skill-authored approach' } },
+        { anchor: { path: 'src/other.ts' }, decision: { chosen: 'unrelated decision' } },
+      ],
+    };
+  }
+
+  it('resolveExistingIntent returns exactly the existingIntent renderManifest received', () => {
+    authorModeCapture.calls.length = 0;
+    const { root } = (() => {
+      const doc = new FakeDocument();
+      const host = doc.createElement('div');
+      return { root: host.attachShadow({ mode: 'open' }) as unknown as FakeShadowRoot };
+    })();
+    const existing = skillIntent();
+
+    renderManifest(root as unknown as ShadowRoot, manifest(), undefined, undefined, existing);
+
+    expect(authorModeCapture.calls).toHaveLength(1);
+    const options = authorModeCapture.calls[0]!;
+    expect(options?.resolveExistingIntent?.()).toBe(existing);
+  });
+
+  it('Covers AE3 (through the wired path). a local edit on a skill-authored anchor exports a file that keeps the decision AND gains importance/note', () => {
+    authorModeCapture.calls.length = 0;
+    const { root } = (() => {
+      const doc = new FakeDocument();
+      const host = doc.createElement('div');
+      return { root: host.attachShadow({ mode: 'open' }) as unknown as FakeShadowRoot };
+    })();
+    const m = manifest(); // single chunk: id 'c1', path 'src/index.ts'
+    renderManifest(root as unknown as ShadowRoot, m, undefined, undefined, skillIntent());
+
+    const options = authorModeCapture.calls[0]!;
+    const existingIntent = options?.resolveExistingIntent?.();
+    expect(existingIntent).toBeDefined();
+
+    // Simulate the author's local author-mode edit on the SAME anchor the
+    // skill already wrote a decision for, then export through the REAL
+    // production functions using the wired `existingIntent`.
+    const local = buildIntentFileFromEdits(
+      m,
+      { chunks: { c1: { important: true, note: 'This is the actual point of the PR.' } } },
+      CAPTURED_AGAINST,
+    );
+    const exported = reconcileIntentFiles(existingIntent, local);
+
+    const entry = exported.entries.find((e) => e.anchor.path === 'src/index.ts')!;
+    expect(entry.decision?.chosen).toBe('skill-authored approach'); // kept
+    expect(entry.important).toBe(true); // gained
+    expect(entry.note).toBe('This is the actual point of the PR.'); // gained
+  });
+
+  it('Covers AE4 (through the wired path). export entry for a different path than the existing entry — both survive', () => {
+    authorModeCapture.calls.length = 0;
+    const { root } = (() => {
+      const doc = new FakeDocument();
+      const host = doc.createElement('div');
+      return { root: host.attachShadow({ mode: 'open' }) as unknown as FakeShadowRoot };
+    })();
+    const m = manifest();
+    renderManifest(root as unknown as ShadowRoot, m, undefined, undefined, skillIntent());
+
+    const options = authorModeCapture.calls[0]!;
+    const existingIntent = options?.resolveExistingIntent?.();
+
+    const local = buildIntentFileFromEdits(m, { chunks: { c1: { important: true } } }, CAPTURED_AGAINST);
+    const exported = reconcileIntentFiles(existingIntent, local);
+
+    const paths = exported.entries.map((e) => e.anchor.path).sort();
+    expect(paths).toEqual(['src/index.ts', 'src/other.ts']); // the untouched anchor survives
+  });
+
+  it('resolveExistingIntent returns undefined when renderManifest is called without an existingIntent (no committed file)', () => {
+    authorModeCapture.calls.length = 0;
+    const doc = new FakeDocument();
+    const host = doc.createElement('div');
+    const root = host.attachShadow({ mode: 'open' }) as unknown as FakeShadowRoot;
+
+    renderManifest(root as unknown as ShadowRoot, manifest());
+    const options = authorModeCapture.calls[0]!;
+    expect(options?.resolveExistingIntent?.()).toBeUndefined();
+  });
 });
 
 describe('attachVerdictSync (U6 attach — no restructure)', () => {
@@ -224,6 +368,33 @@ describe('mountOverlay (content↔SW round-trip)', () => {
     // The SW-returned manifest is handed to the U6 Reader UI, which renders the
     // chunk's title (textContent) into the shadow overlay.
     expect(host?.shadowRoot?.collectText()).toContain('Entry point');
+  });
+
+  it('threads response.intentFile through to the author-mode resolveExistingIntent (R6, feat/author-mode-annotations)', async () => {
+    authorModeCapture.calls.length = 0;
+    const doc = new FakeDocument();
+    const intentFile: IntentFile = {
+      schemaVersion: 1,
+      capturedAgainst: { owner: 'octocat', repo: 'hello-world', baseSha: 'base', headSha: 'a'.repeat(40) },
+      entries: [{ anchor: { path: 'src/index.ts' }, decision: { chosen: 'skill-authored approach' } }],
+    };
+    const messenger: ContentMessenger = {
+      async sendMessage(): Promise<GetManifestResponse> {
+        return { ok: true, manifest: manifest(), intentFile };
+      },
+      async getReviewState(): Promise<GetReviewStateResponse> {
+        return { ok: true, state: { verdicts: [] } };
+      },
+    };
+
+    const mounted = await mountOverlay(
+      { location: { pathname: PR_PATH } as Location, document: doc as unknown as Document },
+      messenger,
+    );
+
+    expect(mounted).toBe(true);
+    expect(authorModeCapture.calls).toHaveLength(1);
+    expect(authorModeCapture.calls[0]?.resolveExistingIntent?.()).toEqual(intentFile);
   });
 
   it('is a no-op off a PR page', async () => {

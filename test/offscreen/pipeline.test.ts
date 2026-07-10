@@ -18,6 +18,7 @@ import { validateManifest } from '../../src/manifest-model/validate.js';
 import type { Chunk, NarrativeSequence } from '../../src/manifest-model/schema.js';
 import type { AnalysisInput, RankFn } from '../../src/analysis/types.js';
 import { fsGrammarLoader, fsAstGrepWasmBytes } from '../analysis/_grammars.js';
+import type { IntentFile } from '../../src/manifest-model/intent.js';
 
 /** Build a unified-diff patch adding every line of `content`. */
 function added(content: string): string {
@@ -185,6 +186,41 @@ describe('runAnalysis (segment → noise → inject rank → manifest)', () => {
     expect(validateManifest(manifest).valid).toBe(true);
     // Each file collapses to a single whole-file chunk.
     expect(manifest.chunks.filter((c) => c.path === 'src/auth/session.ts')).toHaveLength(1);
+  });
+});
+
+describe('runAnalysis — carrying the PR-whole note onto the manifest (U4)', () => {
+  beforeEach(() => {
+    __resetGrammarCacheForTests();
+    __setAstGrepWasmBytesLoaderForTests(fsAstGrepWasmBytes);
+  });
+
+  function intentWithNote(note: string): string {
+    const intent: IntentFile = {
+      schemaVersion: 1,
+      capturedAgainst: { owner: 'chartbeat', repo: 'chartbeat', baseSha: 'base', headSha: 'abc123' },
+      entries: [],
+      note,
+    };
+    return JSON.stringify(intent);
+  }
+
+  it('sets manifest.note from the intent file root note when present', async () => {
+    const input = { ...sampleInput(), intent: intentWithNote('Ignore the test churn.') };
+    const manifest = await runAnalysis(input, fakeRank, fsGrammarLoader);
+    expect(manifest.note).toBe('Ignore the test churn.');
+  });
+
+  it('leaves manifest.note undefined when no intent input is provided', async () => {
+    const manifest = await runAnalysis(sampleInput(), fakeRank, fsGrammarLoader);
+    expect(manifest.note).toBeUndefined();
+  });
+
+  it('leaves manifest.note undefined (and chunks unchanged) on invalid intent JSON, without throwing', async () => {
+    const input = { ...sampleInput(), intent: '{ not valid json' };
+    const manifest = await runAnalysis(input, fakeRank, fsGrammarLoader);
+    expect(manifest.note).toBeUndefined();
+    expect(validateManifest(manifest).valid).toBe(true);
   });
 });
 

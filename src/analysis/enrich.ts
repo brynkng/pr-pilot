@@ -134,18 +134,29 @@ function representativeChunk(group: readonly Chunk[]): Chunk {
   return best;
 }
 
-/** Build the authored `DecisionNode` from an entry's decision content. */
-function buildDecisionNode(entry: IntentEntry): DecisionNode {
+/**
+ * Build the authored `DecisionNode` from an entry's decision content, carried
+ * forward over `base` (a PRIOR entry's merge result targeting the same
+ * chunk, if any). A field the current entry doesn't specify falls back to
+ * `base`'s value rather than being wiped — so a later author-mode-only entry
+ * (e.g. just `important`/`note`, no `decision`) never erases an earlier
+ * entry's decision on the same anchor (feat/author-mode-annotations U3, AE3).
+ */
+function buildDecisionNode(entry: IntentEntry, base?: DecisionNode): DecisionNode {
   const decision: DecisionNode = { provenance: 'authored' };
-  if (entry.confidence !== undefined) decision.confidence = entry.confidence;
+  const confidence = entry.confidence ?? base?.confidence;
+  if (confidence !== undefined) decision.confidence = confidence;
   const d = entry.decision;
-  if (d) {
-    if (d.chosen !== undefined) decision.chosen = d.chosen;
-    if (d.alternativesRejected !== undefined) decision.alternativesRejected = d.alternativesRejected;
-    if (d.rationale !== undefined) decision.rationale = d.rationale;
-    if (d.reversibility !== undefined) decision.reversibility = d.reversibility;
-    if (d.blastRadius !== undefined) decision.blastRadius = d.blastRadius;
-  }
+  const chosen = d?.chosen ?? base?.chosen;
+  if (chosen !== undefined) decision.chosen = chosen;
+  const alternativesRejected = d?.alternativesRejected ?? base?.alternativesRejected;
+  if (alternativesRejected !== undefined) decision.alternativesRejected = alternativesRejected;
+  const rationale = d?.rationale ?? base?.rationale;
+  if (rationale !== undefined) decision.rationale = rationale;
+  const reversibility = d?.reversibility ?? base?.reversibility;
+  if (reversibility !== undefined) decision.reversibility = reversibility;
+  const blastRadius = d?.blastRadius ?? base?.blastRadius;
+  if (blastRadius !== undefined) decision.blastRadius = blastRadius;
   return decision;
 }
 
@@ -159,11 +170,17 @@ function mergeEntryOntoChunk(base: Chunk, entry: IntentEntry): Chunk {
   const authoredCandidate: Chunk = {
     ...base,
     provenance: 'authored',
-    decision: buildDecisionNode(entry),
+    decision: buildDecisionNode(entry, base.decision),
   };
   if (entry.title !== undefined) authoredCandidate.title = entry.title;
   if (entry.summary !== undefined) authoredCandidate.summary = entry.summary;
   if (entry.confidence !== undefined) authoredCandidate.confidence = entry.confidence;
+  // Author-mode annotations (feat/author-mode-annotations U3): `important`/
+  // `note` are NOT in STRUCTURAL_FACT_KEYS, so they merge cleanly onto the
+  // chunk. Their *effect* (pin above the safe stop, override noise demotion)
+  // is applied downstream by budget.ts/model.ts — never here.
+  if (entry.important !== undefined) authoredCandidate.important = entry.important;
+  if (entry.note !== undefined) authoredCandidate.note = entry.note;
 
   return resolveNode<Chunk>([base, authoredCandidate], STRUCTURAL_FACT_KEYS) ?? base;
 }

@@ -111,6 +111,14 @@ export function budgetTargetCount(budget: Budget, total: number, options: Budget
  * stable order — see U5/`skipToImportantIndex`). The top-K become within-budget.
  * The returned list preserves the original READING order (the budget marks which
  * chunks are above/below the line; it does not reorder the walk).
+ *
+ * Author-mode annotations (feat/author-mode-annotations U5, R7, AE1): every
+ * chunk with `important === true` is ALWAYS within-budget, regardless of the
+ * top-K structural cutoff — the budget becomes a floor, not a ceiling, when
+ * importance exceeds it. The above-line set is the UNION of important chunks
+ * and the top-K structural chunks (an important chunk that also ranks in the
+ * top-K is not double-counted). `count` reflects that union's size;
+ * `cutoffScore` still describes the structural boundary alone.
  */
 export function planBudget(
   main: readonly ClassifiedChunk[],
@@ -130,6 +138,11 @@ export function planBudget(
     const r = ranked[i];
     if (r) withinIndices.add(r.index);
   }
+  // Author-important chunks are pinned above the line unconditionally (union,
+  // not a re-rank): the structural cutoff below is untouched by this.
+  main.forEach((entry, index) => {
+    if (entry.chunk.important === true) withinIndices.add(index);
+  });
 
   const budgeted: BudgetedChunk[] = main.map((entry, index) => ({
     chunk: entry.chunk,
@@ -137,6 +150,7 @@ export function planBudget(
   }));
 
   // Boundary score: the lowest score still within budget (the K-th ranked).
+  // Describes the STRUCTURAL cutoff only — unaffected by importance pinning.
   let cutoffScore: number | undefined;
   if (k > 0) {
     const boundary = ranked[k - 1];

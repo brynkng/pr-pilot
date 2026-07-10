@@ -85,6 +85,18 @@ export interface IntentEntry {
   confidence?: number;
   /** Informational plan implementation-unit id (e.g. "U3"), NOT used for anchoring. */
   unit?: string;
+  /**
+   * Author-mode annotations (feat/author-mode-annotations U1): distinct from
+   * `decision` — freeform judgment the structural ranker can't infer, not a
+   * chosen/rationale/alternatives scaffold. `important` pins the chunk above
+   * the safe stop and overrides noise demotion; `note` is freeform prose
+   * rendered beside the chunk's code. Both carry `authored` provenance at
+   * merge time via the chunk's existing `provenance` field (no separate
+   * per-field provenance struct, consistent with how `decision` works today).
+   */
+  important?: boolean;
+  /** Freeform chunk-level note, distinct from `decision`. See `important` above. */
+  note?: string;
 }
 
 /**
@@ -98,6 +110,14 @@ export interface IntentFile {
   capturedAgainst: IntentCapturedAgainst;
   /** The authored entries, in no particular required order. */
   entries: IntentEntry[];
+  /**
+   * Optional whole-PR freeform note (feat/author-mode-annotations U1/R2),
+   * carried onto `NarrativeManifest.note` at assembly time (U4) and rendered
+   * as a banner at the top of the reader (U8), distinct from the re-entry
+   * recap. Authored provenance is implicit (the intent file is always
+   * author-written); there is no per-field provenance struct.
+   */
+  note?: string;
 }
 
 /**

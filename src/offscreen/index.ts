@@ -60,7 +60,7 @@ export {
 // Also import for local use in the listener below (a re-export does not bind
 // the name in this module's scope).
 import { isAnalyzePrRequest } from './contract.js';
-import type { AnalyzePrRequest, AnalyzePrResponse } from './contract.js';
+import type { AnalyzePrResponse } from './contract.js';
 
 // ---------------------------------------------------------------------------
 // Bundled grammar manifest (web_accessible_resources)
@@ -173,8 +173,10 @@ export async function runAnalysis(
   // by enrichWithIntent's structural-fact guard. A missing intent file is the
   // common case (v1-only PR); a malformed one is ignored — either way the
   // structural manifest is unaffected (KTD-M4).
-  const enrichedChunks =
-    input.intent !== undefined ? enrichIntentInto(ranked.chunks, input.intent) : ranked.chunks;
+  const { chunks: enrichedChunks, note } =
+    input.intent !== undefined
+      ? enrichIntentInto(ranked.chunks, input.intent)
+      : { chunks: ranked.chunks, note: undefined };
 
   // 4. Assemble the manifest. Empty verdicts on a freshly-built manifest.
   const sequence: NarrativeSequence = ranked.sequence ?? identitySequence(enrichedChunks, commitOrder);
@@ -184,26 +186,33 @@ export async function runAnalysis(
     chunks: enrichedChunks,
     sequence,
     verdicts: [],
+    ...(note !== undefined ? { note } : {}),
   };
 }
 
 /**
  * Parse + validate the raw committed intent file and merge it onto `chunks`
- * (U2). A parse/validation failure is logged and the chunks are returned
- * UNCHANGED — a malformed intent file must never degrade the structural
- * manifest (KTD-M4). Intent files carry no secrets, so nothing here requires
- * scrubbing; the log is for author/reviewer observability only.
+ * (U2), also lifting the intent file's root-level `note` (feat/author-mode-
+ * annotations U4/R2, R5 PR-level) for the caller to set on
+ * `NarrativeManifest.note`. A parse/validation failure is logged and the
+ * chunks are returned UNCHANGED with `note: undefined` — a malformed intent
+ * file must never degrade the structural manifest (KTD-M4). Intent files
+ * carry no secrets, so nothing here requires scrubbing; the log is for
+ * author/reviewer observability only.
  */
-function enrichIntentInto(chunks: Chunk[], rawIntent: string): Chunk[] {
+function enrichIntentInto(
+  chunks: Chunk[],
+  rawIntent: string,
+): { chunks: Chunk[]; note: string | undefined } {
   const result = parseIntentFile(rawIntent);
   if (!result.valid) {
     console.warn(
       `pr-pilot: ignoring malformed docs/intent file (${result.issues.length} issue(s)): ` +
         result.issues.map((i) => `${i.path || '<root>'}: ${i.message}`).join('; '),
     );
-    return chunks;
+    return { chunks, note: undefined };
   }
-  return enrichWithIntent(chunks, result.intent);
+  return { chunks: enrichWithIntent(chunks, result.intent), note: result.intent.note };
 }
 
 /** Resolve the set of language ids the loader can provide (for noise AST checks). */

@@ -81,6 +81,53 @@ describe('projectManifest (R5 order + R9 noise partition)', () => {
   });
 });
 
+describe('projectManifest — importance overrides noise + orders first (U6, R7/R8)', () => {
+  it('Covers AE2. a chunk with noise + important:true is in main, absent from the noise pile', () => {
+    const m = manifest([
+      chunk({ id: 'a' }),
+      chunk({ id: 'lockfile', noise: noise({ reason: 'lockfile churn' }), important: true }),
+      chunk({ id: 'c' }),
+    ]);
+    const proj = projectManifest(m, 'causal');
+    expect(proj.main.map((e) => e.chunk.id)).toContain('lockfile');
+    expect(proj.noise.map((e) => e.chunk.id)).not.toContain('lockfile');
+  });
+
+  it('a non-important noise chunk is still in the noise pile (regression)', () => {
+    const m = manifest([
+      chunk({ id: 'a' }),
+      chunk({ id: 'b', noise: noise() }),
+      chunk({ id: 'c' }),
+    ]);
+    const proj = projectManifest(m, 'causal');
+    expect(proj.noise.map((e) => e.chunk.id)).toEqual(['b']);
+  });
+
+  it('two important chunks appear first in main, in their original relative order', () => {
+    const m = manifest([
+      chunk({ id: 'a' }),
+      chunk({ id: 'important1', important: true }),
+      chunk({ id: 'b' }),
+      chunk({ id: 'important2', important: true }),
+    ]);
+    const proj = projectManifest(m, 'causal');
+    expect(proj.main.map((e) => e.chunk.id)).toEqual(['important1', 'important2', 'a', 'b']);
+  });
+
+  it('the important-first invariant holds across an order toggle', () => {
+    const m = manifest(
+      [
+        chunk({ id: 'a' }),
+        chunk({ id: 'important1', important: true }),
+        chunk({ id: 'b' }),
+      ],
+      { causalOrder: ['a', 'important1', 'b'], commitOrder: ['b', 'important1', 'a'] },
+    );
+    expect(projectManifest(m, 'causal').main.map((e) => e.chunk.id)).toEqual(['important1', 'a', 'b']);
+    expect(projectManifest(m, 'commit').main.map((e) => e.chunk.id)).toEqual(['important1', 'b', 'a']);
+  });
+});
+
 describe('orderIds', () => {
   it('reads the right sequence list per mode', () => {
     const m = manifest([chunk({ id: 'a' }), chunk({ id: 'b' })], {

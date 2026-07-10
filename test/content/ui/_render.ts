@@ -44,6 +44,8 @@ export function chunk(over: Partial<Chunk> & { id: string }): Chunk {
     ...(over.noise !== undefined ? { noise: over.noise } : {}),
     ...(over.decision !== undefined ? { decision: over.decision } : {}),
     ...(over.confidence !== undefined ? { confidence: over.confidence } : {}),
+    ...(over.important !== undefined ? { important: over.important } : {}),
+    ...(over.note !== undefined ? { note: over.note } : {}),
   };
   return out;
 }
