@@ -15,6 +15,7 @@
   },
   "dependencies": {
     "@ast-grep/wasm": "^0.44.0",
+    "lowlight": "^3.3.0",
     "web-tree-sitter": "^0.26.10",
     "webextension-polyfill": "^0.12.0"
   },

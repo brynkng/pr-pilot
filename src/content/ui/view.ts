@@ -24,6 +24,7 @@ import type {
 } from '../../manifest-model/schema.js';
 import type { OrderMode, WhyModel } from './model.js';
 import { provenanceLabel } from './model.js';
+import { renderHighlightedCode } from './highlight.js';
 
 /** Stable data attribute marking a per-chunk container (U7 verdict hook). */
 export const CHUNK_ID_ATTR = 'data-prnr-chunk-id';
@@ -222,6 +223,16 @@ export function renderChunkCard(
   // Optional summary.
   if (chunk.summary !== undefined && chunk.summary.length > 0) {
     append(card, makeEl(doc, 'p', { text: chunk.summary, className: 'prnr-chunk-summary' }));
+  }
+
+  // Inline code (R11): the chunk's actual source, syntax-highlighted, so the
+  // reviewer sees the change itself — not just metadata. `renderHighlightedCode`
+  // builds the <code> from a token tree via createElement/textContent — PR
+  // content is only ever an inert text node, never parsed as markup (U6 rule).
+  if (chunk.code !== undefined && chunk.code.length > 0) {
+    const pre = makeEl(doc, 'pre', { className: 'prnr-code', attrs: { part: 'chunk-code' } });
+    append(pre, renderHighlightedCode(doc, chunk.code, chunk.path) as unknown as El);
+    append(card, pre);
   }
 
   // Why-panel (R11).

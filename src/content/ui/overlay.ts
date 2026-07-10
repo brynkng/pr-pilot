@@ -1,0 +1,503 @@
+/**
+ * Overlay chrome — the visible, movable panel the Reader/budget/verdict UI lives
+ * in. Until now the overlay mounted into a bare shadow-root host with NO styles,
+ * so it rendered as unstyled content at the bottom of the PR page (invisible as a
+ * panel). This module injects the stylesheet and builds a real panel: floating +
+ * draggable by default, with dock icons to snap it to any screen edge, and a
+ * collapse toggle. Placement persists across page loads via `localStorage`.
+ *
+ * All DOM APIs beyond create/append/setAttribute/textContent are feature-detected
+ * so the dependency-free test stub (which has no `style`, `addEventListener`, or
+ * `localStorage`) still renders the structure and mounts content — it just skips
+ * the drag/dock/persist behavior. PR-derived strings never reach here (the chrome
+ * text is all static), so there is no escaping concern.
+ */
+
+import { append, makeEl, makeButton, type El } from './view.js';
+
+/** localStorage key for the persisted placement (non-sensitive UI pref). */
+const OVERLAY_STATE_KEY = 'prnr.overlay.v1';
+
+/** The dock positions the panel supports. `float` = free-dragged. */
+export const DOCKS = ['float', 'left', 'right', 'top', 'bottom'] as const;
+export type Dock = (typeof DOCKS)[number];
+
+/** Persisted placement. `left`/`top` apply only while floating. */
+interface OverlayState {
+  dock: Dock;
+  left?: number;
+  top?: number;
+  collapsed?: boolean;
+}
+
+/** Remembers the body container per host so re-renders reuse the chrome. */
+const bodies = new WeakMap<object, El>();
+
+/** The dock controls, each a small icon button in the title bar. */
+const DOCK_CONTROLS: ReadonlyArray<{ dock: Dock; icon: string; label: string }> = [
+  { dock: 'left', icon: '⇤', label: 'Dock left' },
+  { dock: 'top', icon: '⤒', label: 'Dock top' },
+  { dock: 'bottom', icon: '⤓', label: 'Dock bottom' },
+  { dock: 'right', icon: '⇥', label: 'Dock right' },
+  { dock: 'float', icon: '⧉', label: 'Float (drag to move)' },
+];
+
+/** The injected stylesheet. Static — never interpolates PR content. */
+const OVERLAY_CSS = `
+:host { all: initial; }
+.prnr-panel {
+  position: fixed; z-index: 2147483000; box-sizing: border-box;
+  display: flex; flex-direction: column;
+  background: #ffffff; color: #1f2328;
+  border: 1px solid rgba(31,35,40,0.15); border-radius: 8px;
+  box-shadow: 0 8px 32px rgba(0,0,0,0.28);
+  font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  max-width: 100vw; max-height: 100vh;
+}
+@media (prefers-color-scheme: dark) {
+  .prnr-panel { background: #0d1117; color: #e6edf3; border-color: rgba(240,246,252,0.15); }
+}
+.prnr-panel[data-dock="float"]  { top: 72px; right: 16px; width: min(440px, 92vw); height: min(72vh, 720px); }
+.prnr-panel[data-dock="right"]  { top: 0; right: 0; height: 100vh; width: min(440px, 92vw); border-radius: 0; }
+.prnr-panel[data-dock="left"]   { top: 0; left: 0; height: 100vh; width: min(440px, 92vw); border-radius: 0; }
+.prnr-panel[data-dock="top"]    { top: 0; left: 0; width: 100vw; height: 46vh; border-radius: 0; }
+.prnr-panel[data-dock="bottom"] { bottom: 0; left: 0; width: 100vw; height: 46vh; border-radius: 0; }
+.prnr-panel[data-collapsed="true"] { height: auto; }
+.prnr-panel[data-collapsed="true"] .prnr-panel-body { display: none; }
+.prnr-panel-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 6px 6px 6px 10px; background: rgba(31,35,40,0.06);
+  border-bottom: 1px solid rgba(31,35,40,0.12); border-radius: 8px 8px 0 0;
+  user-select: none; flex: 0 0 auto;
+}
+.prnr-panel[data-dock="float"] .prnr-panel-bar { cursor: move; }
+@media (prefers-color-scheme: dark) { .prnr-panel-bar { background: rgba(240,246,252,0.06); } }
+.prnr-panel-title { font-weight: 600; font-size: 12px; white-space: nowrap; }
+.prnr-panel-controls { display: flex; gap: 1px; }
+.prnr-panel-controls button {
+  font: inherit; font-size: 13px; line-height: 1; cursor: pointer;
+  background: transparent; color: inherit; border: 1px solid transparent;
+  border-radius: 4px; padding: 3px 6px;
+}
+.prnr-panel-controls button:hover { background: rgba(31,35,40,0.12); }
+.prnr-panel-controls button[aria-pressed="true"] { background: rgba(9,105,218,0.18); border-color: rgba(9,105,218,0.4); }
+.prnr-panel-body { overflow: auto; flex: 1 1 auto; padding: 12px; }
+
+/* ---- Theme tokens (light default; dark override below) ------------------ */
+.prnr-panel {
+  --prnr-muted: #59636e;
+  --prnr-border: rgba(31,35,40,0.15);
+  --prnr-subtle: #f6f8fa;
+  --prnr-accent: #0969da;
+  --prnr-accent-soft: rgba(9,105,218,0.08);
+  --prnr-green: #1a7f37;
+  --prnr-green-soft: rgba(26,127,55,0.12);
+  --prnr-amber: #9a6700;
+  --prnr-amber-soft: rgba(154,103,0,0.12);
+  --prnr-red: #cf222e;
+}
+@media (prefers-color-scheme: dark) {
+  .prnr-panel {
+    --prnr-muted: #8b949e;
+    --prnr-border: rgba(240,246,252,0.15);
+    --prnr-subtle: #161b22;
+    --prnr-accent: #4493f8;
+    --prnr-accent-soft: rgba(56,139,253,0.15);
+    --prnr-green: #3fb950;
+    --prnr-green-soft: rgba(63,185,80,0.15);
+    --prnr-amber: #d29922;
+    --prnr-amber-soft: rgba(210,153,34,0.15);
+    --prnr-red: #f85149;
+  }
+}
+
+/* ---- Content typography reset (shadow DOM UA defaults are too large) ----- */
+.prnr-panel-body h1, .prnr-panel-body h2, .prnr-panel-body h3,
+.prnr-panel-body p, .prnr-panel-body ul, .prnr-panel-body ol {
+  margin: 0; padding: 0; font: inherit;
+}
+.prnr-panel-body ul, .prnr-panel-body ol { list-style: none; }
+
+.prnr-page-hint {
+  margin: 0 0 10px; padding: 7px 10px; border-radius: 6px; font-size: 12px;
+  background: var(--prnr-accent-soft); color: var(--prnr-accent);
+  border: 1px solid var(--prnr-accent);
+}
+.prnr-page-hint[hidden] { display: none; }
+.prnr-reader { display: flex; flex-direction: column; gap: 12px; }
+.prnr-empty, .prnr-flow-empty { color: var(--prnr-muted); font-size: 13px; }
+
+/* ---- Header ------------------------------------------------------------- */
+.prnr-header { display: flex; flex-direction: column; gap: 4px; }
+.prnr-title { display: none; } /* the panel bar already titles the tool */
+.prnr-pr { font-size: 12px; font-weight: 600; }
+.prnr-help { font-size: 11px; color: var(--prnr-muted); line-height: 1.4; }
+
+/* ---- Toolbar + buttons -------------------------------------------------- */
+.prnr-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.prnr-progress {
+  font-size: 12px; font-weight: 600; color: var(--prnr-muted);
+  font-variant-numeric: tabular-nums; margin-right: 2px;
+}
+.prnr-btn {
+  font: inherit; font-size: 12px; line-height: 1.4; cursor: pointer;
+  background: var(--prnr-subtle); color: inherit;
+  border: 1px solid var(--prnr-border); border-radius: 6px; padding: 3px 10px;
+  white-space: nowrap;
+}
+.prnr-btn:hover { border-color: var(--prnr-muted); }
+.prnr-btn-submit {
+  background: var(--prnr-accent); color: #fff; border-color: transparent; font-weight: 600;
+}
+.prnr-btn-submit:hover { filter: brightness(1.05); border-color: transparent; }
+
+/* ---- Badges + kind chips ------------------------------------------------ */
+.prnr-badge {
+  font-size: 9px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em;
+  padding: 1px 6px; border-radius: 999px; border: 1px solid var(--prnr-border);
+  color: var(--prnr-muted); background: var(--prnr-subtle); white-space: nowrap;
+}
+.prnr-badge[data-provenance="inferred-retroactive"] { color: var(--prnr-amber); background: var(--prnr-amber-soft); border-color: transparent; }
+.prnr-badge[data-provenance="authored"] { color: var(--prnr-green); background: var(--prnr-green-soft); border-color: transparent; }
+.prnr-kind {
+  font-size: 9px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em;
+  padding: 1px 6px; border-radius: 999px; white-space: nowrap;
+}
+.prnr-kind-precise { color: var(--prnr-green); background: var(--prnr-green-soft); }
+.prnr-kind-heuristic { color: var(--prnr-amber); background: var(--prnr-amber-soft); }
+
+/* ---- Chunk cards -------------------------------------------------------- */
+.prnr-flow { display: flex; flex-direction: column; gap: 10px; }
+.prnr-chunk {
+  border: 1px solid var(--prnr-border); border-radius: 8px; padding: 12px;
+  background: var(--prnr-subtle);
+}
+.prnr-chunk-current {
+  border-color: var(--prnr-accent); background: var(--prnr-accent-soft);
+  box-shadow: 0 0 0 1px var(--prnr-accent);
+}
+.prnr-chunk-header { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.prnr-chunk-title { font-size: 14px; font-weight: 600; word-break: break-word; }
+.prnr-chunk-path {
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 11px; color: var(--prnr-muted); margin-top: 2px; word-break: break-all;
+}
+.prnr-path-arrow { color: var(--prnr-muted); }
+.prnr-chunk-summary { font-size: 12px; margin-top: 6px; }
+.prnr-code {
+  margin: 10px 0 0; padding: 8px 10px; border-radius: 6px;
+  background: #0d1117; border: 1px solid var(--prnr-border);
+  overflow: auto; max-height: 320px;
+}
+@media (prefers-color-scheme: light) { .prnr-code { background: #f6f8fa; } }
+.prnr-code-text {
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 11.5px; line-height: 1.45; white-space: pre; tab-size: 2;
+  color: #c9d1d9;
+}
+@media (prefers-color-scheme: light) { .prnr-code-text { color: #1f2328; } }
+
+/* Syntax highlighting theme (highlight.js class names). Dark = GitHub-dark. */
+.prnr-code-text .hljs-comment, .prnr-code-text .hljs-quote { color: #8b949e; font-style: italic; }
+.prnr-code-text .hljs-keyword, .prnr-code-text .hljs-selector-tag,
+.prnr-code-text .hljs-literal, .prnr-code-text .hljs-doctag { color: #ff7b72; }
+.prnr-code-text .hljs-string, .prnr-code-text .hljs-meta .hljs-string,
+.prnr-code-text .hljs-regexp, .prnr-code-text .hljs-addition { color: #a5d6ff; }
+.prnr-code-text .hljs-number, .prnr-code-text .hljs-symbol,
+.prnr-code-text .hljs-variable, .prnr-code-text .hljs-template-variable { color: #79c0ff; }
+.prnr-code-text .hljs-title, .prnr-code-text .hljs-title.function_,
+.prnr-code-text .hljs-section { color: #d2a8ff; }
+.prnr-code-text .hljs-title.class_, .prnr-code-text .hljs-type,
+.prnr-code-text .hljs-built_in, .prnr-code-text .hljs-params { color: #ffa657; }
+.prnr-code-text .hljs-attr, .prnr-code-text .hljs-attribute,
+.prnr-code-text .hljs-name, .prnr-code-text .hljs-property { color: #7ee787; }
+.prnr-code-text .hljs-meta, .prnr-code-text .hljs-comment .hljs-doctag { color: #8b949e; }
+@media (prefers-color-scheme: light) {
+  .prnr-code-text .hljs-comment, .prnr-code-text .hljs-quote { color: #6e7781; }
+  .prnr-code-text .hljs-keyword, .prnr-code-text .hljs-selector-tag,
+  .prnr-code-text .hljs-literal, .prnr-code-text .hljs-doctag { color: #cf222e; }
+  .prnr-code-text .hljs-string, .prnr-code-text .hljs-regexp,
+  .prnr-code-text .hljs-addition { color: #0a3069; }
+  .prnr-code-text .hljs-number, .prnr-code-text .hljs-symbol,
+  .prnr-code-text .hljs-variable, .prnr-code-text .hljs-template-variable { color: #0550ae; }
+  .prnr-code-text .hljs-title, .prnr-code-text .hljs-title.function_,
+  .prnr-code-text .hljs-section { color: #8250df; }
+  .prnr-code-text .hljs-title.class_, .prnr-code-text .hljs-type,
+  .prnr-code-text .hljs-built_in, .prnr-code-text .hljs-params { color: #953800; }
+  .prnr-code-text .hljs-attr, .prnr-code-text .hljs-attribute,
+  .prnr-code-text .hljs-name, .prnr-code-text .hljs-property { color: #116329; }
+}
+
+/* ---- Why panel ---------------------------------------------------------- */
+.prnr-why { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--prnr-border); }
+.prnr-why-heading {
+  font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em;
+  color: var(--prnr-muted); margin-bottom: 6px;
+}
+.prnr-why-place {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  font-size: 12px; color: var(--prnr-muted); margin-bottom: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.prnr-why-list { display: flex; flex-direction: column; gap: 6px; }
+.prnr-why-item { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.prnr-why-reason { font-size: 12px; flex: 1 1 60%; }
+.prnr-why-empty { font-size: 12px; color: var(--prnr-muted); }
+.prnr-reviewed { font-size: 12px; color: var(--prnr-muted); margin-top: 10px; }
+.prnr-reviewed-yes { color: var(--prnr-green); font-weight: 600; }
+
+/* ---- Below-the-line + noise sections ------------------------------------ */
+.prnr-belowline-section, .prnr-noise-section { margin-top: 6px; }
+.prnr-noise-heading {
+  font-size: 12px; font-weight: 600; margin-bottom: 6px;
+}
+.prnr-belowline-summary, .prnr-noise-summary {
+  cursor: pointer; font-size: 12px; color: var(--prnr-muted);
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 4px 0;
+}
+.prnr-noise, .prnr-belowline {
+  border-top: 1px solid var(--prnr-border);
+}
+.prnr-noise-title, .prnr-belowline-item { font-weight: 500; }
+.prnr-noise-path {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px; color: var(--prnr-muted);
+}
+.prnr-noise-kind {
+  font-size: 9px; text-transform: uppercase; letter-spacing: 0.04em;
+  color: var(--prnr-muted); border: 1px solid var(--prnr-border);
+  border-radius: 999px; padding: 1px 6px;
+}
+.prnr-noise-body { font-size: 12px; color: var(--prnr-muted); padding: 6px 0 8px 12px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.prnr-belowline-list { display: flex; flex-direction: column; gap: 4px; padding: 4px 0 0 12px; }
+.prnr-belowline-item { font-size: 12px; }
+
+/* ---- Budget control ----------------------------------------------------- */
+.prnr-budget { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; }
+.prnr-budget-label { color: var(--prnr-muted); }
+.prnr-budget-summary { color: var(--prnr-muted); font-variant-numeric: tabular-nums; }
+.prnr-budget-active .prnr-budget-value { font-weight: 600; color: var(--prnr-accent); }
+
+/* ---- Verdicts ----------------------------------------------------------- */
+.prnr-verdicts { margin-top: 6px; }
+.prnr-verdicts-heading { font-size: 12px; font-weight: 600; margin-bottom: 6px; }
+.prnr-verdict-choices { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+.prnr-verdict-summary { font-size: 12px; color: var(--prnr-muted); }
+.prnr-verdict-note-input {
+  font: inherit; font-size: 12px; width: 100%; box-sizing: border-box; margin-top: 6px;
+  border: 1px solid var(--prnr-border); border-radius: 6px; padding: 6px 8px;
+  background: var(--prnr-subtle); color: inherit;
+}
+
+/* ---- Recap -------------------------------------------------------------- */
+.prnr-recap {
+  border: 1px solid var(--prnr-border); border-radius: 8px; padding: 10px 12px;
+  background: var(--prnr-subtle);
+}
+.prnr-recap-heading { font-size: 12px; font-weight: 600; margin-bottom: 4px; }
+.prnr-recap-carried, .prnr-recap-stale-lead { font-size: 12px; color: var(--prnr-muted); }
+.prnr-recap-stale-list { margin-top: 4px; padding-left: 12px; }
+.prnr-recap-stale-item { font-size: 12px; }
+`;
+
+/** The DOM Window for `doc`, if available (content script has one; the stub does not). */
+function windowFor(doc: Document): (Window & typeof globalThis) | undefined {
+  const fromDoc = (doc as unknown as { defaultView?: Window & typeof globalThis }).defaultView;
+  if (fromDoc) return fromDoc;
+  const global = (globalThis as unknown as { window?: Window & typeof globalThis }).window;
+  return global;
+}
+
+/** Load the persisted placement (defaults to floating). Never throws. */
+function loadState(win: (Window & typeof globalThis) | undefined): OverlayState {
+  try {
+    const raw = win?.localStorage?.getItem(OVERLAY_STATE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as OverlayState;
+      if ((DOCKS as readonly string[]).includes(parsed.dock)) return parsed;
+    }
+  } catch {
+    // ignore — a UI pref must never break the overlay
+  }
+  return { dock: 'float' };
+}
+
+/** Persist the current placement read off the panel. Never throws. */
+function saveState(win: (Window & typeof globalThis) | undefined, panel: El): void {
+  try {
+    const state: OverlayState = {
+      dock: (panel.getAttribute('data-dock') as Dock) ?? 'float',
+      collapsed: panel.getAttribute('data-collapsed') === 'true',
+    };
+    const style = (panel as unknown as { style?: CSSStyleDeclaration }).style;
+    if (style && state.dock === 'float') {
+      const left = Number.parseFloat(style.left);
+      const top = Number.parseFloat(style.top);
+      if (Number.isFinite(left)) state.left = left;
+      if (Number.isFinite(top)) state.top = top;
+    }
+    win?.localStorage?.setItem(OVERLAY_STATE_KEY, JSON.stringify(state));
+  } catch {
+    // ignore
+  }
+}
+
+/** Apply floating coordinates (if any) to the panel's inline style. Guarded. */
+function applyFloatCoords(panel: El, state: OverlayState): void {
+  const style = (panel as unknown as { style?: CSSStyleDeclaration }).style;
+  if (!style || state.dock !== 'float') return;
+  if (state.left !== undefined) {
+    style.left = `${state.left}px`;
+    style.right = 'auto';
+  }
+  if (state.top !== undefined) style.top = `${state.top}px`;
+}
+
+/** Switch the panel's dock; clears inline float coords when docking to an edge. */
+function setDock(panel: El, dock: Dock, win: (Window & typeof globalThis) | undefined): void {
+  panel.setAttribute('data-dock', dock);
+  const style = (panel as unknown as { style?: CSSStyleDeclaration }).style;
+  if (style && dock !== 'float') {
+    style.left = '';
+    style.top = '';
+    style.right = '';
+  }
+  // Reflect the active dock on the control buttons (feature-detected DOM only).
+  syncDockPressed(panel);
+  saveState(win, panel);
+}
+
+/** Mark the active dock button pressed (best-effort; skipped under the stub). */
+function syncDockPressed(panel: El): void {
+  const q = (panel as unknown as { querySelectorAll?: (s: string) => Iterable<El> }).querySelectorAll;
+  if (typeof q !== 'function') return;
+  const active = panel.getAttribute('data-dock');
+  for (const btn of q.call(panel, 'button[data-dock]')) {
+    btn.setAttribute('aria-pressed', btn.getAttribute('data-dock') === active ? 'true' : 'false');
+  }
+}
+
+/** Wire drag-to-move on the title bar (floating only). Feature-detected. */
+function wireDrag(
+  panel: El,
+  bar: El,
+  win: (Window & typeof globalThis) | undefined,
+): void {
+  const barEvents = bar as unknown as { addEventListener?: (t: string, h: (e: MouseEvent) => void) => void };
+  const style = (panel as unknown as { style?: CSSStyleDeclaration }).style;
+  if (!win || typeof barEvents.addEventListener !== 'function' || !style) return;
+
+  let dragging = false;
+  let startX = 0;
+  let startY = 0;
+  let originX = 0;
+  let originY = 0;
+
+  barEvents.addEventListener('mousedown', (e: MouseEvent) => {
+    if (panel.getAttribute('data-dock') !== 'float') return; // only float drags
+    const target = e.target as (Element & { closest?: (s: string) => Element | null }) | null;
+    if (target?.closest?.('.prnr-panel-controls')) return; // clicking a control ≠ drag
+    const rect = (panel as unknown as { getBoundingClientRect?: () => DOMRect }).getBoundingClientRect?.();
+    dragging = true;
+    startX = e.clientX;
+    startY = e.clientY;
+    originX = rect ? rect.left : 0;
+    originY = rect ? rect.top : 0;
+    e.preventDefault?.();
+  });
+  win.addEventListener('mousemove', (e: MouseEvent) => {
+    if (!dragging) return;
+    style.left = `${Math.max(0, originX + (e.clientX - startX))}px`;
+    style.top = `${Math.max(0, originY + (e.clientY - startY))}px`;
+    style.right = 'auto';
+  });
+  win.addEventListener('mouseup', () => {
+    if (!dragging) return;
+    dragging = false;
+    saveState(win, panel);
+  });
+}
+
+/** Build the title bar: title + dock icons + collapse toggle. */
+function buildBar(
+  doc: Document,
+  panel: El,
+  win: (Window & typeof globalThis) | undefined,
+): El {
+  const bar = makeEl(doc, 'div', { className: 'prnr-panel-bar', attrs: { part: 'panel-bar' } });
+  append(bar, makeEl(doc, 'span', { text: 'PR Narrative Reader', className: 'prnr-panel-title' }));
+
+  const controls = makeEl(doc, 'div', {
+    className: 'prnr-panel-controls',
+    attrs: { part: 'panel-controls', role: 'group', 'aria-label': 'Panel placement' },
+  });
+  for (const ctl of DOCK_CONTROLS) {
+    const btn = makeButton(doc, {
+      text: ctl.icon,
+      action: `dock-${ctl.dock}`,
+      className: 'prnr-dock-btn',
+      onClick: () => setDock(panel, ctl.dock, win),
+    });
+    btn.setAttribute('data-dock', ctl.dock);
+    btn.setAttribute('aria-label', ctl.label);
+    btn.setAttribute('title', ctl.label);
+    append(controls, btn);
+  }
+  const collapse = makeButton(doc, {
+    text: '–',
+    action: 'collapse',
+    className: 'prnr-collapse-btn',
+    onClick: () => {
+      const next = panel.getAttribute('data-collapsed') === 'true' ? 'false' : 'true';
+      panel.setAttribute('data-collapsed', next);
+      saveState(win, panel);
+    },
+  });
+  collapse.setAttribute('aria-label', 'Collapse / expand');
+  collapse.setAttribute('title', 'Collapse / expand');
+  append(controls, collapse);
+
+  append(bar, controls);
+  return bar;
+}
+
+/**
+ * Ensure the overlay chrome exists inside `container` and return its BODY element
+ * — the container every render path (status, install gate, manifest) should mount
+ * into. Idempotent: the panel is built once per host and reused (its body is
+ * cleared) so drag/dock placement survives re-renders.
+ */
+export function ensureOverlayChrome(container: ShadowRoot | HTMLElement, doc: Document): El {
+  const existing = bodies.get(container);
+  if (existing) {
+    existing.replaceChildren();
+    return existing;
+  }
+  const win = windowFor(doc);
+  const state = loadState(win);
+
+  container.replaceChildren();
+  const style = doc.createElement('style');
+  style.textContent = OVERLAY_CSS;
+  container.appendChild(style);
+
+  const panel = makeEl(doc, 'div', {
+    className: 'prnr-panel',
+    attrs: {
+      part: 'panel',
+      'data-dock': state.dock,
+      'data-collapsed': state.collapsed ? 'true' : 'false',
+    },
+  });
+  const bar = buildBar(doc, panel, win);
+  const body = makeEl(doc, 'div', { className: 'prnr-panel-body', attrs: { part: 'panel-body' } });
+  append(panel, bar, body);
+  container.appendChild(panel);
+
+  applyFloatCoords(panel, state);
+  syncDockPressed(panel);
+  wireDrag(panel, bar, win);
+
+  bodies.set(container, body);
+  return body;
+}
