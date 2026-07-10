@@ -17,6 +17,9 @@ import {
   resolveClientId,
   saveAppSlugOverride,
   saveClientIdOverride,
+  HISTORY_SIGNALS_ENABLED_STORAGE_KEY,
+  loadHistorySignalsEnabled,
+  saveHistorySignalsEnabled,
 } from '../src/config.js';
 
 /** A tiny in-memory storage area satisfying the config storage surface. */
@@ -109,5 +112,32 @@ describe('saveAppSlugOverride', () => {
     expect(
       (await storage.get(APP_SLUG_OVERRIDE_STORAGE_KEY))[APP_SLUG_OVERRIDE_STORAGE_KEY],
     ).toBeUndefined();
+  });
+});
+
+describe('history-signals preference', () => {
+  it('defaults to OFF when unset or storage is unreadable', async () => {
+    expect(await loadHistorySignalsEnabled(new MemStorage())).toBe(false);
+    const throwing = {
+      get: async (): Promise<Record<string, unknown>> => {
+        throw new Error('storage unavailable');
+      },
+    };
+    expect(await loadHistorySignalsEnabled(throwing)).toBe(false);
+  });
+
+  it('round-trips an enabled preference', async () => {
+    const storage = new MemStorage();
+    await saveHistorySignalsEnabled(true, storage);
+    expect(
+      (await storage.get(HISTORY_SIGNALS_ENABLED_STORAGE_KEY))[HISTORY_SIGNALS_ENABLED_STORAGE_KEY],
+    ).toBe(true);
+    expect(await loadHistorySignalsEnabled(storage)).toBe(true);
+  });
+
+  it('ignores a non-boolean stored value', async () => {
+    const storage = new MemStorage();
+    await storage.set({ [HISTORY_SIGNALS_ENABLED_STORAGE_KEY]: 'yes' });
+    expect(await loadHistorySignalsEnabled(storage)).toBe(false);
   });
 });

@@ -37,6 +37,7 @@ function withStats(
     additions?: number;
     deletions?: number;
     changedSymbols?: readonly string[];
+    complexity?: number;
   },
 ): Chunk {
   return { ...chunk, ...stats } as Chunk;
@@ -355,5 +356,104 @@ describe('rank — code-search extension point (KTD3)', () => {
     expect(chunks[0]!.signals.some((s) => s.id === 'code-search-refs')).toBe(false);
     // Still produced a score from the remaining signals.
     expect(typeof chunks[0]!.score).toBe('number');
+  });
+});
+
+describe('rank — cyclomatic complexity signal', () => {
+  it('emits a precise complexity signal above the minimum, lifting the score', () => {
+    const flat = withStats(makeChunk({ id: 'a', path: 'src/a.ts' }), { additions: 3 });
+    const gnarly = withStats(makeChunk({ id: 'b', path: 'src/b.ts' }), { additions: 3, complexity: 12 });
+
+    const { chunks } = rank([flat, gnarly], { commitOrder: ['a', 'b'] });
+    const flatRanked = chunks.find((c) => c.id === 'a')!;
+    const gnarlyRanked = chunks.find((c) => c.id === 'b')!;
+
+    const sig = gnarlyRanked.signals.find((s) => s.id === 'complexity')!;
+    expect(sig).toBeDefined();
+    expect(sig.kind).toBe('precise');
+    expect(sig.reason).toMatch(/complexity is 12/i);
+    expect(sig.reason).toMatch(/11 decision points/i);
+    // Same change size; the complex chunk outscores the flat one.
+    expect(gnarlyRanked.score!).toBeGreaterThan(flatRanked.score!);
+    // No signal emitted for the flat chunk.
+    expect(flatRanked.signals.some((s) => s.id === 'complexity')).toBe(false);
+  });
+
+  it('stays silent below the minimum complexity threshold', () => {
+    const chunk = withStats(makeChunk({ id: 'a', path: 'src/a.ts' }), { complexity: 4 });
+    const { chunks } = rank([chunk], { commitOrder: ['a'] });
+    expect(chunks[0]!.signals.some((s) => s.id === 'complexity')).toBe(false);
+  });
+
+  it('caps the complexity weight so one huge function does not dominate', () => {
+    const huge = withStats(makeChunk({ id: 'a', path: 'src/a.ts' }), { complexity: 500 });
+    const { chunks } = rank([huge], { commitOrder: ['a'] });
+    const sig = chunks[0]!.signals.find((s) => s.id === 'complexity')!;
+    expect(sig.weight).toBeLessThanOrEqual(6);
+  });
+});
+
+describe('rank — HISTORY-TIER heuristics (opt-in via ctx.history)', () => {
+  const ids = (chunk: Chunk): string[] => chunk.signals.map((s) => s.id);
+
+  it('fires nothing when ctx.history is absent (default)', () => {
+    const { chunks } = rank([makeChunk({ id: 'a', path: 'src/a.ts' })], { commitOrder: ['a'] });
+    const hist = ['change-frequency', 'bus-factor', 'first-time-author', 'revert-history'];
+    expect(ids(chunks[0]!).some((id) => hist.includes(id))).toBe(false);
+  });
+
+  it('emits a labeled hotspot heuristic for a frequently-changed file', () => {
+    const { chunks } = rank([makeChunk({ id: 'a', path: 'src/hot.ts' })], {
+      commitOrder: ['a'],
+      history: [
+        { path: 'src/hot.ts', windowDays: 90, commitCount: 12, distinctAuthors: 4, topAuthorShare: 0.4, revertCount: 0 },
+      ],
+    });
+    const sig = chunks[0]!.signals.find((s) => s.id === 'change-frequency')!;
+    expect(sig).toBeDefined();
+    expect(sig.kind).toBe('heuristic');
+    expect(sig.reason).toMatch(/12 commits in the last 90 days/i);
+    expect(sig.weight!).toBeGreaterThan(0);
+  });
+
+  it('emits bus-factor, first-time-author, and revert signals', () => {
+    const { chunks } = rank([makeChunk({ id: 'a', path: 'src/owned.ts' })], {
+      commitOrder: ['a'],
+      history: [
+        {
+          path: 'src/owned.ts',
+          windowDays: 90,
+          commitCount: 6,
+          distinctAuthors: 1,
+          topAuthorShare: 1,
+          authorIsFirstTimeToucher: true,
+          revertCount: 2,
+        },
+      ],
+    });
+    const got = ids(chunks[0]!);
+    expect(got).toContain('bus-factor');
+    expect(got).toContain('first-time-author');
+    expect(got).toContain('revert-history');
+    // Revert weight is capped.
+    expect(chunks[0]!.signals.find((s) => s.id === 'revert-history')!.weight!).toBeLessThanOrEqual(6);
+  });
+
+  it('stays quiet below the hotspot threshold and only maps by path', () => {
+    const { chunks } = rank(
+      [makeChunk({ id: 'a', path: 'src/a.ts' }), makeChunk({ id: 'b', path: 'src/b.ts' })],
+      {
+        commitOrder: ['a', 'b'],
+        history: [
+          { path: 'src/a.ts', windowDays: 90, commitCount: 3, distinctAuthors: 1, topAuthorShare: 1, revertCount: 0 },
+        ],
+      },
+    );
+    // a: only 3 commits (< 5) and commitCount 3 with single owner still yields bus-factor,
+    // but NOT change-frequency; b has no history entry → no history signals at all.
+    const a = chunks.find((c) => c.id === 'a')!;
+    const b = chunks.find((c) => c.id === 'b')!;
+    expect(a.signals.some((s) => s.id === 'change-frequency')).toBe(false);
+    expect(b.signals.some((s) => ['change-frequency', 'bus-factor', 'revert-history'].includes(s.id))).toBe(false);
   });
 });

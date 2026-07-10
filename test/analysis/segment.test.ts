@@ -211,6 +211,31 @@ describe('segment (structural, WASM)', () => {
     // not the whole file's total — so two chunks of one file can score differently.
     expect(addOne.additions).toBe(3);
     expect(double.additions).toBe(3);
+    // A straight-line function has cyclomatic complexity 1 → omitted (only
+    // branch-carrying chunks get the enrichment field).
+    expect(addOne.complexity).toBeUndefined();
+    expect(double.complexity).toBeUndefined();
+  });
+
+  it('attaches cyclomatic complexity for branch-carrying chunks (decision points + 1)', async () => {
+    const source = [
+      'export function classify(n: number): string {',
+      '  if (n < 0) return "neg";',        // +1 (if)
+      '  if (n === 0 || n === 1) {',        // +1 (if) +1 (||)
+      '    return "small";',
+      '  }',
+      '  for (let i = 0; i < n; i++) {',    // +1 (for)
+      '    if (i % 2 === 0 && i > 2) {}',   // +1 (if) +1 (&&)
+      '  }',
+      '  return "big";',
+      '}',
+    ].join('\n');
+    const f = file({ path: 'src/classify.ts', patch: addedFilePatch(source), content: source, additions: 10 });
+
+    const chunks = await segment([f], { grammarLoader: fsGrammarLoader });
+    const classify = chunks.find((c) => c.title === 'export function classify')!;
+    // 6 decision points + 1 = 7.
+    expect(classify.complexity).toBe(7);
   });
 
   it('parses the FULL file and keeps only the declarations the diff touched', async () => {

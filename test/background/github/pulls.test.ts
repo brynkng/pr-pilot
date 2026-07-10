@@ -10,6 +10,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { GithubClient } from '../../../src/background/github/client.js';
 import type { TokenProvider } from '../../../src/background/github/auth.js';
 import {
+  computeFileHistory,
   fetchCommits,
   fetchFileContent,
   fetchFiles,
@@ -245,5 +246,108 @@ describe('fetchRawPrData (the U4 seam)', () => {
     });
     const data = await fetchRawPrData(clientWith(fetchImpl), 'o', 'r', 7);
     expect('gitattributes' in data).toBe(false);
+  });
+});
+
+describe('computeFileHistory (pure)', () => {
+  const NOW = Date.parse('2026-07-01T00:00:00Z');
+  const hc = (login: string | undefined, date: string, message = 'x') => ({
+    commit: { author: { name: login ?? 'Someone', date }, message },
+    author: login !== undefined ? { login } : null,
+  });
+
+  it('counts in-window commits, distinct authors, and top-author share', () => {
+    const commits = [
+      hc('alice', '2026-06-20T00:00:00Z'),
+      hc('alice', '2026-06-25T00:00:00Z'),
+      hc('bob', '2026-06-26T00:00:00Z'),
+      hc('carol', '2026-01-01T00:00:00Z'), // outside the 90-day window → excluded
+    ];
+    const h = computeFileHistory('src/a.ts', commits, { windowDays: 90, nowMs: NOW });
+    expect(h.commitCount).toBe(3);
+    expect(h.distinctAuthors).toBe(2);
+    expect(h.topAuthorShare).toBeCloseTo(2 / 3, 4);
+    expect(h.revertCount).toBe(0);
+    // No PR author supplied → the first-time-toucher flag is left unset.
+    expect(h.authorIsFirstTimeToucher).toBeUndefined();
+  });
+
+  it('flags a first-time author (PR author absent from the file history)', () => {
+    const commits = [hc('alice', '2026-06-20T00:00:00Z'), hc('bob', '2026-06-21T00:00:00Z')];
+    expect(
+      computeFileHistory('p', commits, { windowDays: 90, nowMs: NOW, prAuthor: 'zoe' })
+        .authorIsFirstTimeToucher,
+    ).toBe(true);
+    expect(
+      computeFileHistory('p', commits, { windowDays: 90, nowMs: NOW, prAuthor: 'alice' })
+        .authorIsFirstTimeToucher,
+    ).toBe(false);
+  });
+
+  it('counts reverts from commit messages', () => {
+    const commits = [
+      hc('alice', '2026-06-20T00:00:00Z', 'Revert "add feature"'),
+      hc('bob', '2026-06-21T00:00:00Z', 'This reverts commit abc123'),
+      hc('carol', '2026-06-22T00:00:00Z', 'normal change'),
+    ];
+    expect(computeFileHistory('p', commits, { windowDays: 90, nowMs: NOW }).revertCount).toBe(2);
+  });
+});
+
+describe('fetchRawPrData with includeHistory', () => {
+  it('attaches per-file history when opted in (extra list-commits calls)', async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation((url) => {
+      const u = String(url);
+      if (u.includes('/contents/.gitattributes')) {
+        return Promise.resolve(new Response('{}', { status: 404 }));
+      }
+      if (u.includes('/contents/')) return Promise.resolve(textResponse('export const x = 1;'));
+      if (u.includes('/commits?path=')) {
+        return Promise.resolve(
+          jsonResponse([
+            { commit: { author: { name: 'Alice', date: '2026-06-20T00:00:00Z' }, message: 'fix' }, author: { login: 'alice' } },
+            { commit: { author: { name: 'Bob', date: '2026-06-21T00:00:00Z' }, message: 'Revert "fix"' }, author: { login: 'bob' } },
+          ]),
+        );
+      }
+      if (u.includes('/pulls/7/commits')) {
+        return Promise.resolve(jsonResponse([{ sha: 'c1', commit: { message: 'do a thing' } }]));
+      }
+      if (u.includes('/files')) {
+        return Promise.resolve(
+          jsonResponse([
+            { filename: 'src/x.ts', status: 'modified', patch: '@@ -1 +1 @@', additions: 2, deletions: 1 },
+          ]),
+        );
+      }
+      // GET /pulls/7 — carries the head sha and the PR author.
+      return Promise.resolve(jsonResponse({ number: 7, head: { sha: 'h' }, user: { login: 'carol' } }));
+    });
+
+    const data = await fetchRawPrData(clientWith(fetchImpl), 'o', 'r', 7, {
+      includeHistory: true,
+      nowMs: Date.parse('2026-07-01T00:00:00Z'),
+    });
+    const h = data.history?.find((x) => x.path === 'src/x.ts');
+    expect(h).toBeDefined();
+    expect(h!.commitCount).toBe(2);
+    expect(h!.distinctAuthors).toBe(2);
+    expect(h!.revertCount).toBe(1);
+    // carol authored the PR but never committed to this file → first-time toucher.
+    expect(h!.authorIsFirstTimeToucher).toBe(true);
+  });
+
+  it('does not fetch history by default (no extra calls, no history field)', async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation((url) => {
+      const u = String(url);
+      if (u.includes('/commits?path=')) throw new Error('should not fetch file history when off');
+      if (u.includes('/contents/.gitattributes')) return Promise.resolve(new Response('{}', { status: 404 }));
+      if (u.includes('/contents/')) return Promise.resolve(textResponse('x'));
+      if (u.includes('/files')) return Promise.resolve(jsonResponse([]));
+      if (u.includes('/commits')) return Promise.resolve(jsonResponse([]));
+      return Promise.resolve(jsonResponse({ number: 7, head: { sha: 'h' } }));
+    });
+    const data = await fetchRawPrData(clientWith(fetchImpl), 'o', 'r', 7);
+    expect('history' in data).toBe(false);
   });
 });
