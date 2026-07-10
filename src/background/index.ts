@@ -62,7 +62,7 @@ import {
   type SubmitReviewRequest,
   type SubmitReviewResponse,
 } from './messages.js';
-import { resolveAppSlug, resolveClientId } from '../config.js';
+import { loadHistorySignalsEnabled, resolveAppSlug, resolveClientId } from '../config.js';
 import { loadReviewState, saveReviewState } from '../storage/state.js';
 import type { NarrativeManifest, ReviewVerdict } from '../manifest-model/schema.js';
 import type { AnalysisInput } from '../analysis/types.js';
@@ -86,6 +86,7 @@ export interface SwDeps {
     owner: string,
     repo: string,
     number: number,
+    options?: { includeHistory?: boolean },
   ) => Promise<RawPrData>;
   analyze: (input: AnalysisInput) => Promise<NarrativeManifest>;
   createClient: () => GithubClient;
@@ -140,11 +141,15 @@ export async function buildManifest(
   deps: SwDeps,
 ): Promise<NarrativeManifest> {
   const client = deps.createClient();
+  const includeHistory = await loadHistorySignalsEnabled(
+    browser.storage.local as unknown as { get(k: string): Promise<Record<string, unknown>> },
+  );
   const raw = await deps.fetchRawPrData(
     client,
     coordinates.owner,
     coordinates.repo,
     coordinates.number,
+    { includeHistory },
   );
   const input = raw satisfies AnalysisInput;
   return deps.analyze(input);

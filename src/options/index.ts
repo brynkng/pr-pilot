@@ -24,6 +24,8 @@ import {
   saveClientIdOverride,
   loadSpotlightEnabled,
   saveSpotlightEnabled,
+  loadHistorySignalsEnabled,
+  saveHistorySignalsEnabled,
   type ClientIdStorage,
 } from '../config.js';
 import { DEVICE_VERIFICATION_URL } from '../background/github/device-flow.js';
@@ -389,6 +391,31 @@ function bootstrap(): void {
   bindOptionsPage(elements);
   void bootstrapDeviceFlow(doc);
   void bootstrapSpotlightToggle(doc);
+  void bootstrapHistorySignalsToggle(doc);
+}
+
+/**
+ * Wire the "file git-history signals" preference checkbox to
+ * `chrome.storage.local` (via {@link loadHistorySignalsEnabled}/
+ * {@link saveHistorySignalsEnabled}). Read by the service worker on the next PR
+ * analysis. Default OFF (it adds a GitHub API call per changed file). Best-effort
+ * and browser-only, mirroring {@link bootstrapSpotlightToggle}.
+ */
+async function bootstrapHistorySignalsToggle(doc: Document): Promise<void> {
+  const toggle = doc.getElementById('history-signals-toggle');
+  if (!(toggle instanceof HTMLInputElement)) return;
+  const { default: browser } = await import('webextension-polyfill');
+  const storage = browser.storage.local as unknown as ClientIdStorage & {
+    set(items: Record<string, unknown>): Promise<void>;
+  };
+  try {
+    toggle.checked = await loadHistorySignalsEnabled(storage);
+  } catch {
+    toggle.checked = false; // default off
+  }
+  toggle.addEventListener('change', () => {
+    void saveHistorySignalsEnabled(toggle.checked, storage);
+  });
 }
 
 /**

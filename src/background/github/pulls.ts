@@ -64,6 +64,22 @@ export interface RawPrCommit {
 }
 
 /**
+ * Per-file git-history stats derived from a file's recent default-branch commits
+ * (U5 HISTORY-TIER heuristics). Structurally identical to U4's `FileHistory`
+ * (mirrored, not imported — U3 must not pull the analysis graph into the SW
+ * bundle). Populated only when the opt-in history-signals setting is enabled.
+ */
+export interface RawFileHistory {
+  path: string;
+  windowDays: number;
+  commitCount: number;
+  distinctAuthors: number;
+  topAuthorShare: number;
+  authorIsFirstTimeToucher?: boolean;
+  revertCount: number;
+}
+
+/**
  * The raw, provenance-free PR inputs assembled by U3 and consumed by the
  * offscreen analysis (U4). This is the shared seam between the two units; its
  * shape is intentionally minimal and stable.
@@ -77,6 +93,12 @@ export interface RawPrData {
   commits: RawPrCommit[];
   /** Contents of `.gitattributes` at the head ref, if present. */
   gitattributes?: string;
+  /**
+   * Per-file git-history stats, present only when the opt-in history-signals
+   * setting is enabled (each entry costs an extra "list commits" call). Absent
+   * otherwise; U5's history-tier signals then simply do not fire.
+   */
+  history?: RawFileHistory[];
 }
 
 /** Raw shape of a file entry from `GET /repos/{o}/{r}/pulls/{n}/files`. */
@@ -99,6 +121,19 @@ interface GithubCommitEntry {
 interface GithubPullEntry {
   number: number;
   head: { sha: string };
+  /** The PR author; used by the first-time-author history heuristic. May be absent. */
+  user?: { login?: string } | null;
+}
+
+/**
+ * Raw shape of a commit entry from `GET /repos/{o}/{r}/commits?path=…` (the
+ * repo "list commits" endpoint — the file's history, not the PR's commits).
+ * `author` is the linked GitHub user (null when unlinked); `commit.author`
+ * carries the git author name + ISO date.
+ */
+interface GithubHistoryCommit {
+  commit: { author?: { name?: string; date?: string } | null; message: string };
+  author?: { login?: string } | null;
 }
 
 const PER_PAGE = 100;
@@ -233,6 +268,136 @@ export async function fetchCommits(
  * `Accept: application/vnd.github.raw` so no base64 decode is needed. Requires
  * the PAT's `Contents: Read` scope (KTD2). Non-404 errors propagate.
  */
+/** Cap on how many files we fetch git history for (extra call per file). */
+const MAX_HISTORY_FETCHES = 300;
+
+/** Default window for the history stats, in days. Overridable per call. */
+const DEFAULT_HISTORY_WINDOW_DAYS = 90;
+
+/** Milliseconds in a day. */
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** True when a commit message marks a revert (Meta RADAR revert-rate proxy). */
+function isRevertMessage(message: string): boolean {
+  return /^\s*Revert\b/i.test(message) || /This reverts commit/i.test(message);
+}
+
+/**
+ * Fetch a file's recent history on the default branch (`GET /repos/{o}/{r}/
+ * commits?path=…`), most-recent 100. Window filtering happens in
+ * {@link computeFileHistory}, so this stays a single bounded page.
+ */
+export async function fetchFileHistoryCommits(
+  client: GithubClient,
+  owner: string,
+  repo: string,
+  path: string,
+): Promise<GithubHistoryCommit[]> {
+  const response = await client.request(
+    `/repos/${owner}/${repo}/commits?path=${encodeContentsPath(path)}&per_page=${PER_PAGE}`,
+  );
+  return (await response.json()) as GithubHistoryCommit[];
+}
+
+/**
+ * Fetch the PR author's login (used by the first-time-author history heuristic),
+ * or `undefined` when it cannot be resolved. Best-effort — a failure just leaves
+ * the first-time-author signal off.
+ */
+export async function fetchPrAuthor(
+  client: GithubClient,
+  owner: string,
+  repo: string,
+  number: number,
+): Promise<string | undefined> {
+  try {
+    const pull = await client.requestJson<GithubPullEntry>(`/repos/${owner}/${repo}/pulls/${number}`);
+    const login = pull.user?.login;
+    return typeof login === 'string' && login.length > 0 ? login : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Derive {@link RawFileHistory} from a file's raw commit list (PURE — exported
+ * for tests). Keeps only commits within the window, then computes change
+ * frequency, author concentration, first-time-author, and revert counts.
+ *
+ * @param opts.nowMs    Injected clock (epoch ms) so the window is deterministic.
+ * @param opts.prAuthor PR author login; when given, drives `authorIsFirstTimeToucher`.
+ */
+export function computeFileHistory(
+  path: string,
+  commits: readonly GithubHistoryCommit[],
+  opts: { windowDays: number; nowMs: number; prAuthor?: string },
+): RawFileHistory {
+  const cutoff = opts.nowMs - opts.windowDays * DAY_MS;
+  const inWindow = commits.filter((c) => {
+    const raw = c.commit.author?.date;
+    if (raw === undefined) return true; // no date → cannot exclude; count it.
+    const ms = Date.parse(raw);
+    return Number.isNaN(ms) || ms >= cutoff;
+  });
+
+  const authorCounts = new Map<string, number>();
+  let prAuthorTouched = false;
+  for (const c of inWindow) {
+    const login = c.author?.login;
+    const identity = login ?? c.commit.author?.name ?? '(unknown)';
+    authorCounts.set(identity, (authorCounts.get(identity) ?? 0) + 1);
+    if (opts.prAuthor !== undefined && login === opts.prAuthor) prAuthorTouched = true;
+  }
+
+  const commitCount = inWindow.length;
+  let topCount = 0;
+  for (const n of authorCounts.values()) if (n > topCount) topCount = n;
+  const topAuthorShare = commitCount > 0 ? Math.round((topCount / commitCount) * 1e4) / 1e4 : 0;
+  const revertCount = inWindow.filter((c) => isRevertMessage(c.commit.message)).length;
+
+  const history: RawFileHistory = {
+    path,
+    windowDays: opts.windowDays,
+    commitCount,
+    distinctAuthors: authorCounts.size,
+    topAuthorShare,
+    revertCount,
+  };
+  // Only assert first-time-toucher when we know the PR author AND the file has
+  // history (a brand-new file with no history is not a "first touch" risk).
+  if (opts.prAuthor !== undefined && commitCount > 0) {
+    history.authorIsFirstTimeToucher = !prAuthorTouched;
+  }
+  return history;
+}
+
+/**
+ * Fetch and compute per-file history for every non-removed file (bounded by
+ * {@link MAX_HISTORY_FETCHES}). Best-effort per file: a failed history fetch is
+ * omitted rather than failing the whole analysis. Concurrency is bounded by the
+ * client's own request pool.
+ */
+export async function fetchHistories(
+  client: GithubClient,
+  owner: string,
+  repo: string,
+  files: readonly RawPrFile[],
+  opts: { windowDays: number; nowMs: number; prAuthor?: string },
+): Promise<RawFileHistory[]> {
+  const targets = files.filter((f) => f.status !== 'removed').slice(0, MAX_HISTORY_FETCHES);
+  const results = await Promise.all(
+    targets.map(async (file) => {
+      try {
+        const commits = await fetchFileHistoryCommits(client, owner, repo, file.path);
+        return computeFileHistory(file.path, commits, opts);
+      } catch {
+        return undefined;
+      }
+    }),
+  );
+  return results.filter((h): h is RawFileHistory => h !== undefined);
+}
+
 export async function fetchGitattributes(
   client: GithubClient,
   owner: string,
@@ -313,11 +478,26 @@ async function attachFileContents(
  * Full file contents are then fetched (at the same head ref) so U4 segments real
  * declarations rather than diff fragments.
  */
+/** Options for {@link fetchRawPrData}. All optional; history is off by default. */
+export interface FetchRawPrDataOptions {
+  /**
+   * When true, additionally fetch per-file git history and attach `history`
+   * (one extra "list commits" call per changed file). Off by default — the
+   * caller reads the opt-in setting and passes it through.
+   */
+  includeHistory?: boolean;
+  /** History window in days (default {@link DEFAULT_HISTORY_WINDOW_DAYS}). */
+  historyWindowDays?: number;
+  /** Injectable clock (epoch ms) for deterministic window math in tests. */
+  nowMs?: number;
+}
+
 export async function fetchRawPrData(
   client: GithubClient,
   owner: string,
   repo: string,
   number: number,
+  options: FetchRawPrDataOptions = {},
 ): Promise<RawPrData> {
   const pr = await fetchPullRef(client, owner, repo, number);
   const [files, commits, gitattributes] = await Promise.all([
@@ -331,5 +511,20 @@ export async function fetchRawPrData(
 
   const data: RawPrData = { pr, files, commits };
   if (gitattributes !== undefined) data.gitattributes = gitattributes;
+
+  // Opt-in per-file git history (extra API calls). Best-effort; a failure to
+  // resolve the author or any file's history never fails the analysis.
+  if (options.includeHistory) {
+    const windowDays = options.historyWindowDays ?? DEFAULT_HISTORY_WINDOW_DAYS;
+    const nowMs = options.nowMs ?? Date.now();
+    const prAuthor = await fetchPrAuthor(client, owner, repo, number);
+    const history = await fetchHistories(client, owner, repo, files, {
+      windowDays,
+      nowMs,
+      ...(prAuthor !== undefined ? { prAuthor } : {}),
+    });
+    if (history.length > 0) data.history = history;
+  }
+
   return data;
 }

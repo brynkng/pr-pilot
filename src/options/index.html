@@ -228,6 +228,17 @@
       </label>
     </div>
 
+    <div class="row">
+      <label class="toggle" for="history-signals-toggle">
+        <input id="history-signals-toggle" type="checkbox" />
+        Use file git-history signals (hotspots, ownership, reverts)
+      </label>
+      <p class="hint">
+        Ranks frequently-changed, single-owner, first-touch, and previously-reverted files higher.
+        Off by default — it makes one extra GitHub API call per changed file.
+      </p>
+    </div>
+
     <!-- Everything non-essential lives here, collapsed by default. -->
     <details class="disclosure settings">
       <summary>Settings</summary>

@@ -180,3 +180,43 @@ export async function saveSpotlightEnabled(
 ): Promise<void> {
   await storage.set({ [SPOTLIGHT_ENABLED_STORAGE_KEY]: enabled });
 }
+
+/**
+ * Storage key for the opt-in "history signals" preference — whether ranking
+ * enriches chunks with per-file git-history heuristics (change-frequency /
+ * hotspot, bus-factor, first-time-author, revert history). Default OFF: it
+ * costs one extra GitHub API call per changed file, so users opt in.
+ */
+export const HISTORY_SIGNALS_ENABLED_STORAGE_KEY = 'analysis.historySignalsEnabled' as const;
+
+/** Days of default-branch history the opt-in history signals summarize. */
+export const HISTORY_SIGNALS_WINDOW_DAYS = 90 as const;
+
+/**
+ * Resolve whether the opt-in history signals are enabled. Defaults to `false`
+ * when unset or storage is unreadable (the feature ships OFF — it adds GitHub
+ * API calls, so it is user-enabled, mirroring the code-search extension seam).
+ * @param storage Storage area to read from. Injectable for tests.
+ */
+export async function loadHistorySignalsEnabled(storage: ClientIdStorage): Promise<boolean> {
+  try {
+    const record = await storage.get(HISTORY_SIGNALS_ENABLED_STORAGE_KEY);
+    const value = record[HISTORY_SIGNALS_ENABLED_STORAGE_KEY];
+    if (typeof value === 'boolean') return value;
+  } catch {
+    // Storage unavailable — fall through to the default (off).
+  }
+  return false;
+}
+
+/**
+ * Persist the opt-in history-signals preference.
+ * @param enabled Whether the history signals are on.
+ * @param storage Storage area to write to. Injectable for tests.
+ */
+export async function saveHistorySignalsEnabled(
+  enabled: boolean,
+  storage: { set(items: Record<string, unknown>): Promise<void> },
+): Promise<void> {
+  await storage.set({ [HISTORY_SIGNALS_ENABLED_STORAGE_KEY]: enabled });
+}
