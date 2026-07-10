@@ -3,6 +3,8 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" type="image/png" sizes="32x32" href="../icons/icon-32.png" />
+    <link rel="icon" type="image/png" sizes="16x16" href="../icons/icon-16.png" />
     <title>PR Narrative Reader — Sign in</title>
     <!--
       Credential-entry surface (KTD2). This page runs in the EXTENSION context
@@ -22,41 +24,176 @@
       (no inline handlers) so it satisfies MV3's default CSP.
     -->
     <style>
+      /* Design tokens mirror the in-page reader overlay (src/content/ui/overlay.ts):
+         one GitHub/Primer-style accent, subtle surface hierarchy, 999px status
+         pills — so the popup reads as the same product. Light + dark aware. */
       :root {
         color-scheme: light dark;
-        font-family:
+        --font:
           -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+        --mono: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
+
+        --bg: #ffffff;
+        --fg: #1f2328;
+        --muted: #59636e;
+        --border: rgba(31, 35, 40, 0.15);
+        --subtle: #f6f8fa;
+        --subtle-hover: #eef1f4;
+        --accent: #0969da;
+        --accent-hover: #0860ca;
+        --accent-soft: rgba(9, 105, 218, 0.08);
+        --green: #1a7f37;
+        --green-soft: rgba(26, 127, 55, 0.12);
+        --red: #cf222e;
+        --track: rgba(31, 35, 40, 0.28);
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0d1117;
+          --fg: #e6edf3;
+          --muted: #8b949e;
+          --border: rgba(240, 246, 252, 0.15);
+          --subtle: #161b22;
+          --subtle-hover: #1c232c;
+          --accent: #4493f8;
+          --accent-hover: #539bf5;
+          --accent-soft: rgba(56, 139, 253, 0.15);
+          --green: #3fb950;
+          --green-soft: rgba(63, 185, 80, 0.15);
+          --red: #f85149;
+          --track: rgba(240, 246, 252, 0.28);
+        }
+      }
+
+      * {
+        box-sizing: border-box;
       }
       body {
         margin: 0;
-        padding: 1.25rem 1.4rem;
-        max-width: 40rem;
+        padding: 18px 20px 22px;
+        width: 24rem;
+        max-width: 100%;
+        background: var(--bg);
+        color: var(--fg);
+        font-family: var(--font);
+        font-size: 13px;
         line-height: 1.5;
       }
+      /* Subtle entrance — the popup rises into place on open. */
+      @media (prefers-reduced-motion: no-preference) {
+        body > * {
+          animation: rise 0.32s cubic-bezier(0.22, 0.61, 0.36, 1) both;
+        }
+        @keyframes rise {
+          from {
+            opacity: 0;
+            transform: translateY(6px);
+          }
+        }
+      }
+
+      /* Header: product mark + connection pill. */
+      .app-header {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        margin-bottom: 14px;
+      }
+      .app-header img {
+        width: 28px;
+        height: 28px;
+        flex: none;
+        border-radius: 6px;
+      }
       h1 {
-        font-size: 1.05rem;
-        margin: 0 0 0.5rem;
+        font-size: 0.95rem;
+        font-weight: 600;
+        margin: 0;
+        letter-spacing: -0.01em;
       }
+      .connection {
+        margin-left: auto;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        flex: none;
+        font-size: 11px;
+        font-weight: 600;
+        padding: 3px 10px 3px 9px;
+        border-radius: 999px;
+        border: 1px solid transparent;
+        white-space: nowrap;
+        transition:
+          color 0.2s,
+          background 0.2s;
+      }
+      .connection::before {
+        content: '';
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: currentColor;
+      }
+      .connection[data-connected='true'] {
+        color: var(--green);
+        background: var(--green-soft);
+      }
+      .connection[data-connected='false'] {
+        color: var(--muted);
+        background: var(--subtle);
+        border-color: var(--border);
+      }
+
       p {
-        margin: 0.5rem 0;
-        font-size: 0.9rem;
+        margin: 0.55rem 0;
       }
+      .explainer {
+        color: var(--muted);
+      }
+      .hint {
+        font-size: 12px;
+        color: var(--muted);
+        margin: 0.3rem 0 0;
+      }
+      code {
+        font-family: var(--mono);
+        font-size: 0.85em;
+        padding: 0.1em 0.35em;
+        border-radius: 4px;
+        background: var(--subtle);
+      }
+      a {
+        color: var(--accent);
+      }
+
       label {
         display: block;
         font-weight: 600;
-        font-size: 0.85rem;
-        margin: 1rem 0 0.35rem;
+        font-size: 12px;
+        margin: 0.9rem 0 0.35rem;
       }
       input[type='password'],
       input[type='text'] {
         width: 100%;
-        box-sizing: border-box;
-        padding: 0.5rem 0.6rem;
+        padding: 7px 9px;
         font: inherit;
-        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-        border: 1px solid #8886;
+        font-family: var(--mono);
+        font-size: 12px;
+        color: var(--fg);
+        background: var(--bg);
+        border: 1px solid var(--border);
         border-radius: 6px;
+        transition:
+          border-color 0.12s,
+          box-shadow 0.12s;
       }
+      input[type='password']:focus,
+      input[type='text']:focus {
+        outline: none;
+        border-color: var(--accent);
+        box-shadow: 0 0 0 3px var(--accent-soft);
+      }
+
       .row {
         display: flex;
         gap: 0.5rem;
@@ -66,98 +203,189 @@
       }
       button {
         font: inherit;
-        padding: 0.45rem 0.9rem;
+        font-weight: 600;
+        font-size: 13px;
+        padding: 7px 14px;
         border-radius: 6px;
-        border: 1px solid #8886;
-        background: #2563eb;
+        border: 1px solid transparent;
+        background: var(--accent);
         color: #fff;
         cursor: pointer;
+        transition:
+          background 0.12s,
+          border-color 0.12s,
+          transform 0.06s;
+      }
+      button:hover {
+        background: var(--accent-hover);
+      }
+      button:active {
+        transform: translateY(1px);
+      }
+      button:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
       }
       button.secondary {
-        background: transparent;
-        color: inherit;
+        background: var(--subtle);
+        color: var(--fg);
+        border-color: var(--border);
+      }
+      button.secondary:hover {
+        background: var(--subtle-hover);
+        border-color: var(--muted);
       }
       button:disabled {
         opacity: 0.5;
         cursor: default;
+        transform: none;
       }
+
       .status {
-        margin-top: 0.85rem;
-        font-size: 0.85rem;
+        margin-top: 0.75rem;
+        font-size: 12px;
         min-height: 1.2em;
+        color: var(--muted);
       }
       .status[data-tone='ok'] {
-        color: #15803d;
+        color: var(--green);
       }
       .status[data-tone='error'] {
-        color: #b91c1c;
+        color: var(--red);
       }
-      .hint {
-        font-size: 0.8rem;
-        opacity: 0.8;
+
+      /* Preferences — real switch toggles. The <input> keeps checkbox semantics
+         (id/checked) that index.ts reads and writes; only its paint changes. */
+      .prefs {
+        margin-top: 1.1rem;
+      }
+      .section-label {
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+        color: var(--muted);
+        margin: 0 0 0.5rem;
+      }
+      .pref {
+        padding: 10px 0;
+      }
+      .pref + .pref {
+        border-top: 1px solid var(--border);
       }
       label.toggle {
         display: flex;
         align-items: center;
-        gap: 0.5rem;
+        gap: 10px;
         font-weight: 500;
-        font-size: 0.85rem;
+        font-size: 13px;
         margin: 0;
+        cursor: pointer;
       }
       label.toggle input {
-        width: auto;
+        appearance: none;
+        -webkit-appearance: none;
+        flex: none;
+        position: relative;
+        width: 34px;
+        height: 20px;
+        margin: 0;
+        border-radius: 999px;
+        background: var(--track);
+        cursor: pointer;
+        transition: background 0.15s;
       }
-      .explainer {
-        font-size: 0.85rem;
-        opacity: 0.85;
+      label.toggle input::after {
+        content: '';
+        position: absolute;
+        top: 2px;
+        left: 2px;
+        width: 16px;
+        height: 16px;
+        border-radius: 50%;
+        background: #fff;
+        box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+        transition: transform 0.15s;
       }
-      code {
-        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-        font-size: 0.8rem;
+      label.toggle input:checked {
+        background: var(--accent);
       }
-      hr {
-        border: none;
-        border-top: 1px solid #8884;
-        margin: 1.25rem 0 1rem;
+      label.toggle input:checked::after {
+        transform: translateX(14px);
       }
-      .connection {
-        font-size: 0.9rem;
-        font-weight: 600;
-        margin: 0.25rem 0 0.5rem;
+      label.toggle input:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
       }
-      .connection[data-connected='true'] {
-        color: #15803d;
+      .pref .hint {
+        margin-left: 44px;
       }
-      .connection[data-connected='false'] {
-        color: inherit;
-        opacity: 0.75;
-        font-weight: 500;
-      }
+
       .device-code {
-        margin: 0.85rem 0;
-        padding: 0.85rem 1rem;
-        border: 1px solid #8886;
+        margin: 1rem 0;
+        padding: 14px 16px;
+        border: 1px solid var(--accent);
         border-radius: 8px;
-        background: #8881;
+        background: var(--accent-soft);
+      }
+      .device-code p {
+        margin: 0;
+        font-size: 12px;
       }
       .device-code .code {
-        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-        font-size: 1.6rem;
+        font-family: var(--mono);
+        font-size: 1.75rem;
         font-weight: 700;
-        letter-spacing: 0.12em;
+        letter-spacing: 0.14em;
+        color: var(--fg);
         user-select: all;
+        margin: 0.4rem 0;
+      }
+
+      hr {
+        border: none;
+        border-top: 1px solid var(--border);
+        margin: 1.25rem 0 1rem;
       }
       details.disclosure {
-        margin-top: 1rem;
+        margin-top: 1.1rem;
       }
       details.disclosure > summary {
         cursor: pointer;
         font-weight: 600;
-        font-size: 0.9rem;
+        font-size: 13px;
+        color: var(--fg);
+        list-style: none;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 4px 0;
+        border-radius: 4px;
+      }
+      details.disclosure > summary::-webkit-details-marker {
+        display: none;
+      }
+      details.disclosure > summary::before {
+        content: '';
+        width: 0;
+        height: 0;
+        border-left: 5px solid currentColor;
+        border-top: 4px solid transparent;
+        border-bottom: 4px solid transparent;
+        transition: transform 0.15s;
+        color: var(--muted);
+      }
+      details.disclosure[open] > summary::before {
+        transform: rotate(90deg);
+      }
+      details.disclosure > summary:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
       }
       details.disclosure[open] > summary {
         margin-bottom: 0.25rem;
       }
+
       /* State-adaptive visibility — index.ts sets <body data-connected>. */
       .only-connected,
       .only-disconnected {
@@ -175,11 +403,13 @@
     </style>
   </head>
   <body data-connected="loading">
-    <h1>PR Narrative Reader</h1>
-
-    <p id="connection-state" class="connection" data-connected="false" role="status" aria-live="polite">
-      Checking connection…
-    </p>
+    <header class="app-header">
+      <img src="../icons/icon-48.png" alt="" />
+      <h1>PR Narrative Reader</h1>
+      <span id="connection-state" class="connection" data-connected="false" role="status" aria-live="polite">
+        Checking…
+      </span>
+    </header>
 
     <!-- Shown only before a connection exists. -->
     <div class="only-disconnected">
@@ -221,23 +451,27 @@
 
     <!-- Reviewing preferences (persisted to chrome.storage.local; read live by
          the content script's page driver). -->
-    <div class="row">
-      <label class="toggle" for="spotlight-toggle">
-        <input id="spotlight-toggle" type="checkbox" checked />
-        Spotlight code on the page (dim everything except the current chunk)
-      </label>
-    </div>
+    <section class="prefs">
+      <p class="section-label">Reading preferences</p>
 
-    <div class="row">
-      <label class="toggle" for="history-signals-toggle">
-        <input id="history-signals-toggle" type="checkbox" />
-        Use file git-history signals (hotspots, ownership, reverts)
-      </label>
-      <p class="hint">
-        Ranks frequently-changed, single-owner, first-touch, and previously-reverted files higher.
-        Off by default — it makes one extra GitHub API call per changed file.
-      </p>
-    </div>
+      <div class="pref">
+        <label class="toggle" for="spotlight-toggle">
+          <input id="spotlight-toggle" type="checkbox" checked />
+          <span>Spotlight code on the page (dim everything except the current chunk)</span>
+        </label>
+      </div>
+
+      <div class="pref">
+        <label class="toggle" for="history-signals-toggle">
+          <input id="history-signals-toggle" type="checkbox" />
+          <span>Use file git-history signals (hotspots, ownership, reverts)</span>
+        </label>
+        <p class="hint">
+          Ranks frequently-changed, single-owner, first-touch, and previously-reverted files higher.
+          Off by default — it makes one extra GitHub API call per changed file.
+        </p>
+      </div>
+    </section>
 
     <!-- Everything non-essential lives here, collapsed by default. -->
     <details class="disclosure settings">

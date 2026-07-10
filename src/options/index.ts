@@ -480,7 +480,7 @@ async function bootstrapDeviceFlow(doc: Document): Promise<void> {
     },
     setConnection(connected) {
       if (connectionEl) {
-        connectionEl.textContent = connected ? '✓ GitHub connected' : 'Not connected';
+        connectionEl.textContent = connected ? 'Connected' : 'Not connected';
         connectionEl.setAttribute('data-connected', connected ? 'true' : 'false');
       }
       // Drive the page's state-adaptive layout (see index.html): connected →

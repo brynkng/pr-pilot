@@ -49,11 +49,13 @@ const grammarsDistDir = resolve(offscreenDistDir, 'grammars');
 const backgroundDistDir = resolve(distDir, 'background');
 const contentDistDir = resolve(distDir, 'content');
 const optionsDistDir = resolve(distDir, 'options');
+const iconsDistDir = resolve(distDir, 'icons');
 
 await mkdir(grammarsDistDir, { recursive: true });
 await mkdir(backgroundDistDir, { recursive: true });
 await mkdir(contentDistDir, { recursive: true });
 await mkdir(optionsDistDir, { recursive: true });
+await mkdir(iconsDistDir, { recursive: true });
 
 // 1. Manifest selection.
 await copyFile(resolve(projectRoot, manifestFile), resolve(distDir, 'manifest.json'));
@@ -202,6 +204,15 @@ const htmlCopies = [
 ];
 for (const { from, to } of htmlCopies) {
   await copyFile(resolve(projectRoot, from), to);
+}
+
+// 6b. Copy the extension icons (manifest `icons` + `action.default_icon`, and
+// the options-page favicon) into dist/icons/.
+for (const size of [16, 32, 48, 128]) {
+  await copyFile(
+    resolve(projectRoot, `src/icons/icon-${size}.png`),
+    resolve(iconsDistDir, `icon-${size}.png`),
+  );
 }
 
 console.log(`[build] Selected ${manifestFile} -> dist/manifest.json (target=${target}).`);
