@@ -149,7 +149,13 @@ export async function runAnalysis(
   //    Commit messages feed the commit-intent heuristic.
   const commitOrder = deriveCommitOrder(annotated);
   const commitMessages = input.commits.map((c) => c.message);
-  const ranked = rank(annotated, { commitOrder, commitMessages });
+  const ranked = rank(annotated, {
+    commitOrder,
+    commitMessages,
+    // Opt-in per-file history (present only when the history-signals setting is
+    // on); drives U5's HISTORY-TIER heuristics. Absent → those signals no-op.
+    ...(input.history ? { history: input.history } : {}),
+  });
 
   // 4. Assemble the manifest. Empty verdicts on a freshly-built manifest.
   const sequence: NarrativeSequence = ranked.sequence ?? identitySequence(ranked.chunks, commitOrder);

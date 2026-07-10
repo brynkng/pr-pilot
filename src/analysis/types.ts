@@ -69,6 +69,44 @@ export interface AnalysisCommit {
 }
 
 /**
+ * Per-file git-history stats (U5 HISTORY-TIER heuristics), derived by U3 from the
+ * file's recent commit history on the default branch. Present only when the
+ * opt-in history-signals setting is enabled (extra GitHub API calls); absent
+ * otherwise and the corresponding ranking signals simply do not fire.
+ *
+ * Everything is a within-window count/ratio computed from commit metadata — no
+ * build, no coverage, no instrumentation. Structurally identical to U3's
+ * `RawFileHistory` (mirrored, not imported, to keep U4 independently buildable).
+ */
+export interface FileHistory {
+  /** Repo-relative path these stats describe (matches a chunk's `path`). */
+  path: string;
+  /** Window in days the stats cover, for legible reasons. */
+  windowDays: number;
+  /**
+   * Commits touching this path within the window — the CodeScene/Nagappan-Ball
+   * change-frequency (hotspot) signal. A file that churns often is worth
+   * reading before a rarely-touched one.
+   */
+  commitCount: number;
+  /** Distinct commit authors within the window (diffusion-of-responsibility). */
+  distinctAuthors: number;
+  /**
+   * Share of the window's commits by the single most active author, in [0, 1].
+   * Near 1.0 with `distinctAuthors === 1` is a bus-factor-1 signal.
+   */
+  topAuthorShare: number;
+  /**
+   * True when the PR author has NO prior commit to this path in the window — a
+   * "first time touching this file" risk flag (stronger on sensitive paths).
+   * `undefined` when the PR author could not be resolved.
+   */
+  authorIsFirstTimeToucher?: boolean;
+  /** Window commits whose message marks a revert (Meta RADAR revert-rate proxy). */
+  revertCount: number;
+}
+
+/**
  * The raw PR data the offscreen pipeline analyzes. Structurally identical to
  * U3's `RawPrData`; consumed here without importing U3.
  */
@@ -78,6 +116,11 @@ export interface AnalysisInput {
   commits: AnalysisCommit[];
   /** Contents of `.gitattributes` (head ref), if fetched. Used for generated-file overrides. */
   gitattributes?: string;
+  /**
+   * Per-file git-history stats, when the opt-in history-signals setting is on.
+   * Absent otherwise; U5's history-tier signals then simply do not fire.
+   */
+  history?: FileHistory[];
 }
 
 /**
@@ -89,7 +132,7 @@ export interface AnalysisInput {
  */
 export type RankFn = (
   chunks: Chunk[],
-  ctx: { commitOrder: string[]; commitMessages?: string[] },
+  ctx: { commitOrder: string[]; commitMessages?: string[]; history?: FileHistory[] },
 ) => { chunks: Chunk[]; sequence: NarrativeSequence };
 
 /**

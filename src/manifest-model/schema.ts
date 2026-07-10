@@ -208,6 +208,13 @@ export interface Chunk {
    * string matching in the ranker, never rendered as HTML.
    */
   changedSymbols?: string[];
+  /**
+   * Cyclomatic complexity of this chunk's changed code (decision points + 1),
+   * computed from the AST at segmentation time. A build-free proxy for how dense
+   * the chunk is to review (see U5 rank signal `complexity`; CodeScene-style
+   * complexity × change signal). Absent for non-parsed / trivial chunks.
+   */
+  complexity?: number;
   /** Ranking signals contributing to importance, each labeled precise/heuristic. */
   signals: RankingSignal[];
   /**

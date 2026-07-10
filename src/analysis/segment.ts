@@ -95,6 +95,11 @@ interface Segment {
    * AST. Feeds the ranker's within-PR reference heuristic. Omitted when none.
    */
   symbols?: string[];
+  /**
+   * Cyclomatic complexity of the segment (decision points + 1), from the AST.
+   * Feeds the ranker's `complexity` signal. Omitted when trivial (≤ 1).
+   */
+  complexity?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -348,6 +353,50 @@ function declaredSymbols(node: SgNode): string[] {
 const COMMENT_KIND = 'comment';
 
 /**
+ * Tree-sitter node kinds that introduce a control-flow branch — each adds one
+ * to the cyclomatic count (McCabe: decision points + 1). Shared across the
+ * js/ts/tsx grammars. `switch_case` counts per `case`; the `switch` header and
+ * `default` do not (a switch of N cases = N branches).
+ */
+const DECISION_KINDS = new Set([
+  'if_statement',
+  'for_statement',
+  'for_in_statement',
+  'while_statement',
+  'do_statement',
+  'switch_case',
+  'catch_clause',
+  'ternary_expression',
+]);
+
+/** Short-circuiting logical operators — each occurrence adds a branch. */
+const LOGICAL_OPERATORS = new Set(['&&', '||', '??']);
+
+/**
+ * Cyclomatic complexity of an AST subtree: decision points + 1 (McCabe). A
+ * build-free, deterministic proxy for how dense a chunk is to review — a
+ * heavily-branched function is worth reading before a flat one of the same size
+ * (CodeScene's complexity × change-frequency hotspot model; SonarSource notes
+ * cognitive complexity correlates even better, left as a future refinement).
+ * Counts branch-introducing statements plus each `&&`/`||`/`??` in a condition.
+ */
+function cyclomaticComplexity(node: SgNode): number {
+  let count = 1;
+  const walk = (n: SgNode): void => {
+    const kind = n.kind();
+    if (DECISION_KINDS.has(kind)) {
+      count += 1;
+    } else if (kind === 'binary_expression') {
+      const op = n.field('operator');
+      if (op && LOGICAL_OPERATORS.has(op.text())) count += 1;
+    }
+    for (const child of n.children_nodes()) walk(child);
+  };
+  walk(node);
+  return count;
+}
+
+/**
  * The set of new-file lines the diff touched, in TRUE 1-based coordinates.
  * Built from the patch by {@link changedLinesFromPatch}. A declaration is kept
  * as a chunk only when its line span intersects one of these.
@@ -466,6 +515,8 @@ function structuralSegments(
     fillSpan(seg, startLine, node.range().end.line);
     const symbols = declaredSymbols(node);
     if (symbols.length > 0) seg.symbols = symbols;
+    const complexity = cyclomaticComplexity(node);
+    if (complexity > 1) seg.complexity = complexity;
     segments.push(seg);
   }
 
@@ -632,6 +683,7 @@ export async function segmentFile(
     if (seg.additions !== undefined) chunk.additions = seg.additions;
     if (seg.deletions !== undefined) chunk.deletions = seg.deletions;
     if (seg.symbols !== undefined) chunk.changedSymbols = seg.symbols;
+    if (seg.complexity !== undefined) chunk.complexity = seg.complexity;
     if (file.previousPath !== undefined) chunk.previousPath = file.previousPath;
     chunks.push(chunk);
   }

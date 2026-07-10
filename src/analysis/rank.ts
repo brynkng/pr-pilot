@@ -13,6 +13,10 @@
  *     - file status               (added / removed / renamed — from `previousPath`
  *                                  or U4-attached `status`)
  *     - change size               (additions + deletions on the chunk/path)
+ *     - cyclomatic complexity     (decision points + 1, from U4's AST — a
+ *                                  build-free CodeScene-style density signal;
+ *                                  SonarSource cognitive complexity is a noted
+ *                                  future refinement)
  *     - path-pattern classification flags for auth / migration /
  *       public-API-surface / generated paths
  *     - test↔source pairing        (the file's test/implementation counterpart
@@ -26,6 +30,20 @@
  *     - (extension point, DEFAULT OFF) a coarse, heavily-cached GitHub
  *       code-search count. NOT called in v1: the API is 10 req/min,
  *       default-branch-only, and imprecise (KTD3). Left as a typed seam.
+ *
+ *   HISTORY-TIER (`kind:'heuristic'`, OPT-IN — fire only when `ctx.history` is
+ *   supplied; U3 populates it from the file's recent default-branch commits when
+ *   the history-signals setting is enabled, since it costs extra GitHub API
+ *   calls). Each is a labeled heuristic with a plain-text reason, exactly like
+ *   the within-PR/code-search signals — this transform stays pure, consuming the
+ *   already-fetched stats rather than making network calls itself:
+ *     - change frequency / hotspot   (commits-to-this-file over a window —
+ *                                     Nagappan-Ball relative churn, CodeScene
+ *                                     complexity × change-frequency).
+ *     - code-ownership signals        (bus-factor-1 concentration; first-time-
+ *                                     author-touching-this-file).
+ *     - historical revert rate        (Meta RADAR: paths whose changes are often
+ *                                     reverted are higher-risk to review).
  *
  * All emitted signals are `provenance:'structural'` (the only rung v1 emits).
  *
@@ -42,17 +60,20 @@ import type {
   NarrativeSequence,
   RankingSignal,
 } from '../manifest-model/schema.js';
+import type { FileHistory } from './types.js';
 
 /**
  * The shared seam U4's offscreen pipeline injects. `rank` implements it exactly.
  * `ctx.commitOrder` is the order the PR's commits landed (chunk ids); it is
  * passed straight through to `sequence.commitOrder` (R5). `ctx.commitMessages`
  * (optional) are the PR's commit messages, used by the commit-intent heuristic
- * to boost chunks the author explicitly named.
+ * to boost chunks the author explicitly named. `ctx.history` (optional) carries
+ * per-file git-history stats when the opt-in history-signals setting is on; the
+ * HISTORY-TIER heuristics fire only when it is present.
  */
 export type RankFn = (
   chunks: Chunk[],
-  ctx: { commitOrder: string[]; commitMessages?: string[] },
+  ctx: { commitOrder: string[]; commitMessages?: string[]; history?: FileHistory[] },
 ) => { chunks: Chunk[]; sequence: NarrativeSequence };
 
 /**
@@ -95,6 +116,8 @@ export interface ChunkChangeStats {
   readonly deletions?: number;
   /** Symbols this chunk defines/changes (for within-PR reference counting). */
   readonly changedSymbols?: readonly string[];
+  /** Cyclomatic complexity of the chunk's code (decision points + 1), from U4's AST. */
+  readonly complexity?: number;
 }
 
 /** Weights for the precise/heuristic signal families. Tuned so a single */
@@ -103,6 +126,15 @@ const WEIGHTS = {
   /** Base weight for a change-size signal per ~50 changed lines (capped). */
   sizeBase: 1,
   sizeCap: 8,
+  /**
+   * Precise: cyclomatic complexity of the chunk's code (CodeScene-style
+   * complexity signal). Weight per ~10 units of complexity, capped so a single
+   * gnarly function informs — but does not dominate — the score.
+   */
+  complexityBase: 2,
+  complexityCap: 6,
+  /** Minimum complexity before the signal fires (skip trivial, flat code). */
+  complexityMin: 5,
   /** Per-status precise weights. */
   statusAdded: 3,
   statusRemoved: 2,
@@ -127,12 +159,24 @@ const WEIGHTS = {
   /** Heuristic: per (imprecise) out-of-PR code-search reference, capped low. */
   codeSearchRef: 0.25,
   codeSearchCap: 4,
+  /** HISTORY-TIER heuristics (opt-in; fire only when ctx.history is present). */
+  /** Per commit touching this file in the window (hotspot), capped. */
+  changeFrequency: 0.4,
+  changeFrequencyCap: 5,
+  /** Bus-factor-1 concentration: a single author owns nearly all of the history. */
+  busFactorOne: 3,
+  /** The PR author has no prior commit to this file (first-time toucher). */
+  firstTimeAuthor: 2,
+  /** Per historical revert of this file's changes (RADAR risk), capped. */
+  revert: 2,
+  revertCap: 6,
 } as const;
 
 /** Stable signal ids (mirror the U1 fixtures / KTD3 vocabulary). */
 const SIGNAL_ID = {
   status: 'file-status',
   size: 'change-size',
+  complexity: 'complexity',
   auth: 'auth-path',
   migration: 'migration-path',
   publicApi: 'public-api-surface',
@@ -141,6 +185,10 @@ const SIGNAL_ID = {
   withinPrRefs: 'within-pr-refs',
   commitIntent: 'commit-intent',
   codeSearchRefs: 'code-search-refs',
+  changeFrequency: 'change-frequency',
+  busFactor: 'bus-factor',
+  firstTimeAuthor: 'first-time-author',
+  revertHistory: 'revert-history',
 } as const;
 
 /**
@@ -187,6 +235,8 @@ function readChangeStats(chunk: Chunk): ChunkChangeStats {
   if (Array.isArray(changedSymbols)) {
     stats.changedSymbols = changedSymbols.filter((s): s is string => typeof s === 'string');
   }
+  const complexity = bag['complexity'];
+  if (typeof complexity === 'number' && Number.isFinite(complexity)) stats.complexity = complexity;
   return stats;
 }
 
@@ -374,6 +424,25 @@ function computePreciseSignals(chunk: Chunk, stats: ChunkChangeStats): RankingSi
     });
   }
 
+  // --- cyclomatic complexity (CodeScene-style density signal) ------------
+  const complexity = stats.complexity ?? 0;
+  if (complexity >= WEIGHTS.complexityMin) {
+    const complexityWeight = Math.min(
+      WEIGHTS.complexityCap,
+      round((complexity / 10) * WEIGHTS.complexityBase),
+    );
+    signals.push({
+      id: SIGNAL_ID.complexity,
+      kind: 'precise',
+      reason: `Cyclomatic complexity is ${complexity} (${plural(
+        complexity - 1,
+        'decision point',
+      )}); denser control flow takes more care to review.`,
+      weight: complexityWeight,
+      provenance: 'structural',
+    });
+  }
+
   // --- path-pattern classification flags ---------------------------------
   const path = chunk.path;
   if (PATH_PATTERNS.auth.test(path)) {
@@ -542,6 +611,83 @@ function computeCodeSearchSignal(
   };
 }
 
+/** git-history hotspot threshold: below this the change-frequency signal is noise. */
+const HISTORY_HOTSPOT_MIN_COMMITS = 5;
+/** Ownership-concentration threshold for the bus-factor-1 signal. */
+const BUS_FACTOR_SHARE_MIN = 0.8;
+
+/**
+ * Compute the OPT-IN HISTORY-TIER heuristics for one chunk from its file's
+ * `FileHistory` (populated by U3 only when the history-signals setting is on).
+ * Emits up to four labeled heuristics — change-frequency/hotspot, bus-factor-1
+ * concentration, first-time-author, and historical revert rate — each with a
+ * plain-text reason. Returns `[]` when there is no history or nothing fires.
+ * Pure: it consumes already-fetched stats and never touches the network.
+ */
+function computeHistorySignals(history: FileHistory | undefined): RankingSignal[] {
+  if (!history) return [];
+  const signals: RankingSignal[] = [];
+
+  // Change frequency / hotspot (CodeScene, Nagappan-Ball relative churn).
+  if (history.commitCount >= HISTORY_HOTSPOT_MIN_COMMITS) {
+    const weight = Math.min(
+      WEIGHTS.changeFrequencyCap,
+      round(history.commitCount * WEIGHTS.changeFrequency),
+    );
+    signals.push({
+      id: SIGNAL_ID.changeFrequency,
+      kind: 'heuristic',
+      reason: `Frequently changed: ${plural(history.commitCount, 'commit')} in the last ${
+        history.windowDays
+      } days (a hotspot; historical churn correlates with defects).`,
+      weight,
+      provenance: 'structural',
+    });
+  }
+
+  // Bus-factor-1: one author owns nearly all recent history.
+  if (history.distinctAuthors === 1 && history.topAuthorShare >= BUS_FACTOR_SHARE_MIN && history.commitCount > 1) {
+    signals.push({
+      id: SIGNAL_ID.busFactor,
+      kind: 'heuristic',
+      reason: `Single-owner file (bus factor 1): one author made all ${plural(
+        history.commitCount,
+        'recent commit',
+      )}; changes here concentrate knowledge risk.`,
+      weight: WEIGHTS.busFactorOne,
+      provenance: 'structural',
+    });
+  }
+
+  // First-time author touching this file.
+  if (history.authorIsFirstTimeToucher === true && history.commitCount > 0) {
+    signals.push({
+      id: SIGNAL_ID.firstTimeAuthor,
+      kind: 'heuristic',
+      reason: `First change to this file by the PR author (no prior commit here in the last ${history.windowDays} days).`,
+      weight: WEIGHTS.firstTimeAuthor,
+      provenance: 'structural',
+    });
+  }
+
+  // Historical revert rate (Meta RADAR proxy).
+  if (history.revertCount > 0) {
+    const weight = Math.min(WEIGHTS.revertCap, round(history.revertCount * WEIGHTS.revert));
+    signals.push({
+      id: SIGNAL_ID.revertHistory,
+      kind: 'heuristic',
+      reason: `This file's changes have been reverted before (${plural(
+        history.revertCount,
+        'revert',
+      )} in the last ${history.windowDays} days; a churn/instability signal).`,
+      weight,
+      provenance: 'structural',
+    });
+  }
+
+  return signals;
+}
+
 /** Sum of signal weights → the aggregate chunk score. */
 function aggregateScore(signals: ReadonlyArray<RankingSignal>): number {
   let score = 0;
@@ -601,10 +747,16 @@ export const rank: RankFn = (chunks, ctx) => {
  */
 export function rankWith(
   chunks: Chunk[],
-  ctx: { commitOrder: string[]; commitMessages?: string[] },
+  ctx: { commitOrder: string[]; commitMessages?: string[]; history?: FileHistory[] },
   options: RankOptions,
 ): { chunks: Chunk[]; sequence: NarrativeSequence } {
   const codeSearch = options.codeSearch;
+
+  // Index the opt-in per-file history by path once (absent → no history signals).
+  const historyByPath = new Map<string, FileHistory>();
+  for (const h of ctx.history ?? []) {
+    if (!historyByPath.has(h.path)) historyByPath.set(h.path, h);
+  }
 
   // Precompute each chunk's stats + reference haystack once (O(n)).
   const prepared = chunks.map((chunk) => {
@@ -644,6 +796,8 @@ export function rankWith(
 
     const codeSearchSignal = computeCodeSearchSignal(chunk, stats, codeSearch);
     if (codeSearchSignal) signals.push(codeSearchSignal);
+
+    signals.push(...computeHistorySignals(historyByPath.get(chunk.path)));
 
     const score = aggregateScore(signals);
 
