@@ -27,6 +27,9 @@
 import type { Chunk } from '../manifest-model/schema.js';
 import type { OverlayInsets } from './ui/overlay.js';
 
+/** Inclusive new-file line ranges to focus (a chunk's changed windows). */
+type Ranges = ReadonlyArray<readonly [number, number]>;
+
 /** Outcome of a reveal attempt (drives the caller's "open the diff tab" nudge). */
 export type RevealStatus =
   | 'revealed' // scrolled to + highlighted the file container
@@ -295,17 +298,22 @@ export function createPageDriver(
     return cells;
   }
 
+  /** Whether new-file line `ln` falls inside any inclusive range. */
+  function inRanges(ln: number, ranges: Ranges): boolean {
+    for (const [a, b] of ranges) if (ln >= a && ln <= b) return true;
+    return false;
+  }
+
   /**
-   * The row of the LOWEST-numbered rendered NEW-side line within
-   * `[startLine, endLine]` for file `hex` — the top of the chunk's changed code
-   * as actually shown in the diff. A structural chunk starts at its declaration
-   * line (e.g. `export function Scene` at line 50), but that line is usually
-   * unchanged and lives in a collapsed gap, so it is NOT a diff row; the chunk's
-   * first CHANGED line (the first hunk inside its span) is. Scrolling there shows
-   * the reviewer the chunk's actual diff instead of parking at the file top.
-   * Returns undefined until at least one of the chunk's rows has rendered.
+   * The row of the LOWEST-numbered rendered NEW-side line within `ranges` for
+   * file `hex` — the top of the chunk's changed code as actually shown in the
+   * diff. A structural chunk starts at its declaration line (e.g. `export
+   * function Scene` at line 50), but that line is usually unchanged and lives in
+   * a collapsed gap, so it is NOT a diff row; the chunk's first CHANGED line is.
+   * Scrolling there shows the reviewer the chunk's actual diff instead of parking
+   * at the file top. Returns undefined until at least one such row has rendered.
    */
-  function firstRenderedRowInRange(hex: string, startLine: number, endLine: number): Element | undefined {
+  function firstRenderedRowInRange(hex: string, ranges: Ranges): Element | undefined {
     let best: Element | undefined;
     let bestLine = Infinity;
     for (const cell of newSideCellsForFile(hex)) {
@@ -313,7 +321,7 @@ export function createPageDriver(
         'data-line-number',
       );
       const ln = raw != null ? Number(raw) : NaN;
-      if (!Number.isFinite(ln) || ln < startLine || ln > endLine || ln >= bestLine) continue;
+      if (!Number.isFinite(ln) || ln >= bestLine || !inRanges(ln, ranges)) continue;
       const row = (cell as { closest?: (s: string) => Element | null }).closest?.('tr');
       if (row) {
         best = row;
@@ -325,13 +333,12 @@ export function createPageDriver(
 
   /**
    * Mark every currently-rendered NEW-side row of file `hex` whose line falls in
-   * `[startLine, endLine]` as focus (bright), skipping rows already marked.
-   * Idempotent and re-runnable: called once up front and again from the row
-   * observer as GitHub renders the file's rows (they load lazily, after reveal),
-   * so scrolling into the range keeps lighting up rows instead of leaving them
-   * dimmed.
+   * any of `ranges` as focus (bright), skipping rows already marked. Idempotent
+   * and re-runnable: called once up front and again from the row observer as
+   * GitHub renders the file's rows (they load lazily, after reveal), so scrolling
+   * into the range keeps lighting up rows instead of leaving them dimmed.
    */
-  function markFocusRows(hex: string, startLine: number, endLine: number): void {
+  function markFocusRows(hex: string, ranges: Ranges): void {
     if (focusRows.length >= MAX_FOCUS_ROWS) return;
     for (const cell of newSideCellsForFile(hex)) {
       if (focusRows.length >= MAX_FOCUS_ROWS) break;
@@ -339,7 +346,7 @@ export function createPageDriver(
         'data-line-number',
       );
       const ln = raw != null ? Number(raw) : NaN;
-      if (!Number.isFinite(ln) || ln < startLine || ln > endLine) continue;
+      if (!Number.isFinite(ln) || !inRanges(ln, ranges)) continue;
       const row = (cell as { closest?: (s: string) => Element | null }).closest?.('tr');
       if (row && !focusSeen.has(row)) {
         row.classList?.add(FOCUS_LINE_CLASS);
@@ -366,7 +373,7 @@ export function createPageDriver(
    * stable diff ancestor re-marks the focus range (and re-dims freshly-appearing
    * regions) as GitHub renders the file's rows on demand.
    */
-  function applySpotlight(hex: string, startLine: number, endLine: number): void {
+  function applySpotlight(hex: string, ranges: Ranges): void {
     clearSpotlight();
     const qsa = (doc as { querySelectorAll?: (s: string) => ArrayLike<Element> }).querySelectorAll;
     if (typeof qsa !== 'function') return;
@@ -386,7 +393,7 @@ export function createPageDriver(
     // Dim the current file's non-focus rows, then mark the focus range across
     // the rows rendered so far.
     dimCurrentFileRows(hex);
-    markFocusRows(hex, startLine, endLine);
+    markFocusRows(hex, ranges);
 
     // Keep marking (and dimming new regions) as GitHub renders more rows. We
     // observe a STABLE ancestor of every file, not `#diff-<hex>` itself — that
@@ -408,7 +415,7 @@ export function createPageDriver(
     if (typeof MO === 'function' && observeRoot) {
       const observer = new MO(() => {
         dimCurrentFileRows(hex);
-        markFocusRows(hex, startLine, endLine);
+        markFocusRows(hex, ranges);
       });
       observer.observe(observeRoot, { childList: true, subtree: true });
       rowObserver = observer;
@@ -453,18 +460,26 @@ export function createPageDriver(
       // render the file's rows, so the target line becomes reachable.
       scrollIntoBand(win, fileEl, insets, 'start');
 
-      // Resolve the target: the chunk's true new-file line row when we can find
-      // it (retrying while virtualized rows render), else the file container.
+      // Resolve the target: a row within the chunk's changed windows when we can
+      // find one (retrying while virtualized rows render), else the file
+      // container. Prefer the precise changed ranges (only what changed); fall
+      // back to the whole [line, endLine] span for chunks without them.
       let target: Element = fileEl;
       const line = chunk?.line;
-      const endLine = chunk?.endLine ?? line;
-      if (typeof line === 'number') {
+      const ranges: Ranges =
+        chunk?.changedRanges && chunk.changedRanges.length > 0
+          ? chunk.changedRanges
+          : typeof line === 'number'
+            ? [[line, chunk?.endLine ?? line]]
+            : [];
+      if (ranges.length > 0) {
         // Prefer the chunk's first CHANGED row (its declaration line is usually
         // an unchanged, collapsed line with no diff row); fall back to the exact
         // line if the diff happens to render it. Retry while rows load lazily.
         for (let attempt = 0; attempt < LINE_RETRIES; attempt += 1) {
           const row =
-            firstRenderedRowInRange(hex, line, endLine ?? line) ?? findLineRow(doc, fileEl, hex, line);
+            firstRenderedRowInRange(hex, ranges) ??
+            (typeof line === 'number' ? findLineRow(doc, fileEl, hex, line) : undefined);
           if (row) {
             target = row;
             break;
@@ -478,10 +493,10 @@ export function createPageDriver(
       scrollIntoBand(win, target, insets, 'center');
       current = target;
 
-      // Spotlight the chunk's line range (dim everything else), when enabled and
-      // we know the line; otherwise clear any prior dim (file-level fallback).
-      if (spotlightEnabled && typeof line === 'number') {
-        applySpotlight(hex, line, chunk?.endLine ?? line);
+      // Spotlight the chunk's changed windows (dim everything else) when enabled
+      // and we know them; otherwise clear any prior dim (file-level fallback).
+      if (spotlightEnabled && ranges.length > 0) {
+        applySpotlight(hex, ranges);
       } else {
         clearSpotlight();
       }

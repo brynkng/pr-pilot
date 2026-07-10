@@ -100,6 +100,19 @@ interface Segment {
    * Feeds the ranker's `complexity` signal. Omitted when trivial (≤ 1).
    */
   complexity?: number;
+  /**
+   * Contiguous runs of CHANGED new-file lines within the segment, each padded
+   * by a few context lines (true 1-based, inclusive). The Reader shows/highlights
+   * only these — the changed code plus a little context — rather than the whole
+   * declaration. Omitted when the line span is unknown.
+   */
+  changedRanges?: Array<[number, number]>;
+  /**
+   * The segment's source trimmed to {@link changedRanges} (context + changed +
+   * context, non-adjacent windows joined by an elision marker). Shown in the
+   * Reader card instead of the whole declaration. Omitted when unavailable.
+   */
+  code?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -253,6 +266,44 @@ export function reconstructNewContent(file: AnalysisFile): FileContent {
     deletionsAt[deletionsAt.length - 1]! += pendingDel;
   }
   return { text: out.join('\n'), fromPatch: true, lineMap, addedMask, deletionsAt };
+}
+
+/** Context lines kept on each side of a changed run in the trimmed view. */
+const CODE_CONTEXT = 3;
+/** Marker between non-adjacent windows in a trimmed code excerpt. */
+const ELISION = '  ⋯';
+
+/**
+ * Contiguous runs of CHANGED new-file lines within `[startLine, endLine]`, each
+ * padded by {@link CODE_CONTEXT} context lines and merged when they touch/overlap
+ * (true 1-based, inclusive). A line counts as changed when it was added or has a
+ * deletion attributed to it. Empty when nothing in the span changed.
+ */
+function changedWindows(
+  startLine: number,
+  endLine: number,
+  changed: ChangedLines,
+): Array<[number, number]> {
+  const windows: Array<[number, number]> = [];
+  for (let line = startLine; line <= endLine; line += 1) {
+    if (!changed.added.has(line) && !changed.deletionsBeforeLine.has(line)) continue;
+    const a = Math.max(startLine, line - CODE_CONTEXT);
+    const b = Math.min(endLine, line + CODE_CONTEXT);
+    const last = windows[windows.length - 1];
+    if (last && a <= last[1] + 1) last[1] = Math.max(last[1], b);
+    else windows.push([a, b]);
+  }
+  return windows;
+}
+
+/**
+ * The source in `lines` (0-based array of the full new file) sliced to
+ * `windows` (true 1-based, inclusive), non-adjacent windows joined by an
+ * elision marker. Returns undefined when there are no windows.
+ */
+function excerptFromWindows(lines: string[], windows: Array<[number, number]>): string | undefined {
+  if (windows.length === 0) return undefined;
+  return windows.map(([a, b]) => lines.slice(a - 1, b).join('\n')).join(`\n${ELISION}\n`);
 }
 
 // ---------------------------------------------------------------------------
@@ -558,9 +609,22 @@ function structuralSegments(
 
   // Keep only declarations the diff touched (a changed line within their span),
   // then order deterministically by start line.
-  return segments
+  const kept = segments
     .filter((s) => s.additions !== undefined || s.deletions !== undefined)
     .sort((a, b) => a.startLine - b.startLine);
+
+  // Trim each kept segment to its changed lines + a little context, for both the
+  // Reader card (seg.code) and the on-page spotlight (seg.changedRanges).
+  const fullLines = fullText.split('\n');
+  for (const seg of kept) {
+    if (seg.newLine === undefined || seg.endNewLine === undefined) continue;
+    const windows = changedWindows(seg.newLine, seg.endNewLine, changed);
+    const excerpt = excerptFromWindows(fullLines, windows);
+    if (excerpt === undefined) continue;
+    seg.changedRanges = windows;
+    seg.code = excerpt;
+  }
+  return kept;
 }
 
 // ---------------------------------------------------------------------------
@@ -673,11 +737,14 @@ export async function segmentFile(
       title: seg.title,
       signals: [],
       provenance: 'structural',
-      code: capCode(seg.text),
+      // Show the change, not the whole declaration: the trimmed excerpt (changed
+      // lines + a little context) when we have it, else the full segment text.
+      code: capCode(seg.code ?? seg.text),
       status: file.status,
     };
     if (seg.newLine !== undefined) chunk.line = seg.newLine;
     if (seg.endNewLine !== undefined) chunk.endLine = seg.endNewLine;
+    if (seg.changedRanges !== undefined) chunk.changedRanges = seg.changedRanges;
     // Per-chunk change size + declared symbols (attached only when present) so
     // the ranker scores each chunk on its OWN content, not the whole file.
     if (seg.additions !== undefined) chunk.additions = seg.additions;

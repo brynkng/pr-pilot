@@ -184,6 +184,14 @@ export interface Chunk {
    */
   endLine?: number;
   /**
+   * Contiguous runs of CHANGED new-file lines within `[line, endLine]`, each
+   * padded by a few context lines (true 1-based, inclusive, ascending). The
+   * Reader highlights ONLY these on the page — the changed code plus a little
+   * context — instead of the whole declaration span. Absent when unknown (no
+   * patch) or for whole-file/text-fallback chunks.
+   */
+  changedRanges?: Array<[number, number]>;
+  /**
    * GitHub change status of the file this chunk belongs to (carried from U3), so
    * the ranker can score added/removed/renamed differently without re-deriving
    * it. Structural fact; absent only when unknown.

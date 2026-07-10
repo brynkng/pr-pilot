@@ -45,6 +45,7 @@ const STRUCTURAL_FACT_KEYS: ReadonlyArray<keyof Chunk> = [
   'code',
   'line',
   'endLine',
+  'changedRanges',
   'status',
   'additions',
   'deletions',
