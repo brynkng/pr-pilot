@@ -17,6 +17,7 @@
  */
 
 import type { PullRequestRef } from '../../manifest-model/schema.js';
+import { branchToSlug } from '../../manifest-model/intent.js';
 import type { GithubClient } from './client.js';
 import { GithubApiError } from './client.js';
 
@@ -99,6 +100,12 @@ export interface RawPrData {
    * otherwise; U5's history-tier signals then simply do not fire.
    */
   history?: RawFileHistory[];
+  /**
+   * Raw contents of the committed `docs/intent/<branch-slug>.json` at the head
+   * ref, if shipped (Mode 2, KTD-M1). Parsed/validated downstream (offscreen,
+   * U2); a missing file is normal (v1-only PR) and simply omits this field.
+   */
+  intent?: string;
 }
 
 /** Raw shape of a file entry from `GET /repos/{o}/{r}/pulls/{n}/files`. */
@@ -120,7 +127,7 @@ interface GithubCommitEntry {
 /** Raw shape of a pull-request object from `GET /repos/{o}/{r}/pulls/{n}`. */
 interface GithubPullEntry {
   number: number;
-  head: { sha: string };
+  head: { sha: string; ref: string };
   /** The PR author; used by the first-time-author history heuristic. May be absent. */
   user?: { login?: string } | null;
 }
@@ -197,6 +204,23 @@ async function paginate<T>(client: GithubClient, startPath: string): Promise<T[]
   return items;
 }
 
+/** The PR's head identity: sha (pinned into RawPrData) + branch name (Mode 2 intent lookup). */
+interface PullHead {
+  headSha: string;
+  headRef: string;
+}
+
+/** Fetch the PR object, resolving both its HEAD sha and HEAD branch name in one call. */
+async function fetchPullHead(
+  client: GithubClient,
+  owner: string,
+  repo: string,
+  number: number,
+): Promise<PullHead> {
+  const pull = await client.requestJson<GithubPullEntry>(`/repos/${owner}/${repo}/pulls/${number}`);
+  return { headSha: pull.head.sha, headRef: pull.head.ref };
+}
+
 /** Fetch the PR object to resolve its current HEAD sha (pinned into RawPrData). */
 export async function fetchPullRef(
   client: GithubClient,
@@ -204,8 +228,8 @@ export async function fetchPullRef(
   repo: string,
   number: number,
 ): Promise<PullRequestRef> {
-  const pull = await client.requestJson<GithubPullEntry>(`/repos/${owner}/${repo}/pulls/${number}`);
-  return { owner, repo, number, headSha: pull.head.sha };
+  const head = await fetchPullHead(client, owner, repo, number);
+  return { owner, repo, number, headSha: head.headSha };
 }
 
 /** Fetch the unified diff for the PR (`Accept: application/vnd.github.diff`). */
@@ -414,6 +438,67 @@ export async function fetchGitattributes(
   }
 }
 
+/**
+ * Fetch the committed `docs/intent/<branch-slug>.json` at the PR's head ref
+ * (Mode 2, KTD-M1). Discovery: list `docs/intent/` at `headRef` via the
+ * contents API and match the slug derived from `headRef` against the listing;
+ * if the directory listing 404s or does not contain the expected filename,
+ * fall back to a direct fetch by slug (covers a listing quirk or a branch that
+ * was since renamed but whose file is still there under its original slug).
+ * Returns `undefined` when no intent file is found (a v1-only PR — normal).
+ * Non-404 errors propagate, mirroring {@link fetchGitattributes}.
+ */
+export async function fetchIntent(
+  client: GithubClient,
+  owner: string,
+  repo: string,
+  headRef: string,
+): Promise<string | undefined> {
+  const filename = `${branchToSlug(headRef)}.json`;
+  const dirPath = `/repos/${owner}/${repo}/contents/docs/intent?ref=${encodeURIComponent(headRef)}`;
+
+  try {
+    const listing = await client.requestJson<unknown>(dirPath);
+    if (Array.isArray(listing) && listing.some((e) => isContentEntryNamed(e, filename))) {
+      return await fetchIntentFileByName(client, owner, repo, headRef, filename);
+    }
+    // Listing succeeded but did not include the expected file — try the
+    // direct-fetch fallback below rather than giving up immediately.
+  } catch (err) {
+    if (!(err instanceof GithubApiError) || err.status !== 404) throw err;
+    // No docs/intent/ directory at all — fall through to the direct fetch.
+  }
+  return fetchIntentFileByName(client, owner, repo, headRef, filename);
+}
+
+/** True when a GitHub contents-API listing entry has the given `name`. */
+function isContentEntryNamed(entry: unknown, name: string): boolean {
+  return (
+    typeof entry === 'object' &&
+    entry !== null &&
+    (entry as Record<string, unknown>)['name'] === name
+  );
+}
+
+/** Direct fetch of one `docs/intent/<filename>` file's raw contents; `undefined` on 404. */
+async function fetchIntentFileByName(
+  client: GithubClient,
+  owner: string,
+  repo: string,
+  ref: string,
+  filename: string,
+): Promise<string | undefined> {
+  try {
+    return await client.requestText(
+      `/repos/${owner}/${repo}/contents/docs/intent/${filename}?ref=${encodeURIComponent(ref)}`,
+      { accept: 'application/vnd.github.raw' },
+    );
+  } catch (err) {
+    if (err instanceof GithubApiError && err.status === 404) return undefined;
+    throw err;
+  }
+}
+
 /** Percent-encode a repo-relative path for the contents API, preserving `/`. */
 function encodeContentsPath(path: string): string {
   return path.split('/').map(encodeURIComponent).join('/');
@@ -499,11 +584,13 @@ export async function fetchRawPrData(
   number: number,
   options: FetchRawPrDataOptions = {},
 ): Promise<RawPrData> {
-  const pr = await fetchPullRef(client, owner, repo, number);
-  const [files, commits, gitattributes] = await Promise.all([
+  const head = await fetchPullHead(client, owner, repo, number);
+  const pr: PullRequestRef = { owner, repo, number, headSha: head.headSha };
+  const [files, commits, gitattributes, intent] = await Promise.all([
     fetchFiles(client, owner, repo, number),
     fetchCommits(client, owner, repo, number),
     fetchGitattributes(client, owner, repo, pr.headSha),
+    fetchIntent(client, owner, repo, head.headRef),
   ]);
 
   // Enrich files with full content at the head ref (best-effort, in place).
@@ -511,6 +598,7 @@ export async function fetchRawPrData(
 
   const data: RawPrData = { pr, files, commits };
   if (gitattributes !== undefined) data.gitattributes = gitattributes;
+  if (intent !== undefined) data.intent = intent;
 
   // Opt-in per-file git history (extra API calls). Best-effort; a failure to
   // resolve the author or any file's history never fails the analysis.
