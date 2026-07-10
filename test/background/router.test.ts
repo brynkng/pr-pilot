@@ -91,7 +91,7 @@ function fakeDeps(): {
 describe('buildManifest (RawPrData → AnalysisInput handoff)', () => {
   it('fetches raw PR data then forwards it verbatim to offscreen analysis', async () => {
     const { deps, seen } = fakeDeps();
-    const manifest = await buildManifest(
+    const { manifest, intentFile } = await buildManifest(
       { owner: PR.owner, repo: PR.repo, number: PR.number },
       deps,
     );
@@ -101,6 +101,8 @@ describe('buildManifest (RawPrData → AnalysisInput handoff)', () => {
     expect(seen.analyzed[0]?.pr.number).toBe(42);
     expect(seen.analyzed[0]?.files[0]?.path).toBe('src/index.ts');
     expect(manifest.pr.number).toBe(42);
+    // No docs/intent/<branch>.json in this fixture's RawPrData → omitted.
+    expect(intentFile).toBeUndefined();
   });
 });
 
@@ -119,6 +121,56 @@ describe('handleRequest (content↔SW round-trip)', () => {
     if ('ok' in response && response.ok && 'manifest' in response) {
       expect(response.manifest.pr.number).toBe(42);
       expect(response.manifest.chunks).toHaveLength(1);
+    }
+  });
+
+  it('carries the committed intent file (feat/author-mode-annotations R6) when RawPrData.intent is present and valid', async () => {
+    const intentJson = JSON.stringify({
+      schemaVersion: 1,
+      capturedAgainst: { owner: PR.owner, repo: PR.repo, baseSha: 'base', headSha: PR.headSha },
+      entries: [
+        { anchor: { path: 'src/index.ts' }, decision: { chosen: 'skill-authored approach' } },
+      ],
+    });
+    const deps: SwDeps = {
+      fetchRawPrData: async () => ({ ...rawPrData(), intent: intentJson }),
+      analyze: async (inputArg) => manifestFor(inputArg.pr),
+      createClient: () => ({}) as unknown as GithubClient,
+      submitReview: async () => {
+        throw new Error('submitReview not expected in this test');
+      },
+    };
+    const request: ContentToSwRequest = {
+      type: GET_MANIFEST,
+      target: 'sw',
+      coordinates: { owner: PR.owner, repo: PR.repo, number: PR.number },
+    };
+    const response = await handleRequest(request, deps);
+    expect('ok' in response && response.ok).toBe(true);
+    if ('ok' in response && response.ok && 'manifest' in response) {
+      expect(response.intentFile?.entries[0]?.decision?.chosen).toBe('skill-authored approach');
+    }
+  });
+
+  it('omits intentFile (never throws) when RawPrData.intent is malformed', async () => {
+    const deps: SwDeps = {
+      fetchRawPrData: async () => ({ ...rawPrData(), intent: '{ not valid json' }),
+      analyze: async (inputArg) => manifestFor(inputArg.pr),
+      createClient: () => ({}) as unknown as GithubClient,
+      submitReview: async () => {
+        throw new Error('submitReview not expected in this test');
+      },
+    };
+    const request: ContentToSwRequest = {
+      type: GET_MANIFEST,
+      target: 'sw',
+      coordinates: { owner: PR.owner, repo: PR.repo, number: PR.number },
+    };
+    const response = await handleRequest(request, deps);
+    expect('ok' in response && response.ok).toBe(true);
+    if ('ok' in response && response.ok && 'manifest' in response) {
+      expect(response.intentFile).toBeUndefined();
+      expect(response.manifest.pr.number).toBe(42); // structural manifest unaffected
     }
   });
 
