@@ -271,6 +271,27 @@ describe('page-driver spotlight on the /changes view', () => {
     expect(otherFileSameLine.classList.contains(FOCUS)).toBe(false);
   });
 
+  it('scrolls/highlights the chunk\'s first CHANGED row, not its (unchanged) start line', async () => {
+    // A structural chunk starts at its declaration line (50), which is an
+    // unchanged line in a collapsed gap — no diff row. The first rendered row in
+    // range is line 54 (the first hunk inside the function). Reveal must target
+    // that row, not fall back to the file container.
+    const path = 'src/render/Scene.tsx';
+    const hex = await sha256Hex(path);
+    const doc = new Doc();
+    const content = buildDiffContent(doc);
+    const region = addRegion(doc, content, hex);
+    const row54 = addRow(doc, region, hex, 54); // first changed line of the chunk
+    addRow(doc, region, hex, 100);
+
+    const driver = createPageDriver(makeWin(doc), { spotlight: true });
+    await driver.reveal({ path, line: 50, endLine: 278 } as unknown as Chunk);
+
+    // The focus/scroll target is the line-54 row (its declaration line 50 has no row).
+    expect(row54.classList.contains('prnr-page-focus')).toBe(true);
+    expect(row54.classList.contains(FOCUS)).toBe(true);
+  });
+
   it('dims sibling files and clears everything on dispose', async () => {
     const path = 'src/render/Scene.tsx';
     const hex = await sha256Hex(path);

@@ -46,8 +46,13 @@ const FILE_ID_RE = /^diff-[0-9a-f]{64}$/;
 const MAX_DIM_FILES = 200;
 /** Cap focus-row marking so a giant chunk can't spin (rows are rendered-only). */
 const MAX_FOCUS_ROWS = 400;
-/** How many times to re-check for a virtualized line row after scrolling. */
-const LINE_RETRIES = 5;
+/**
+ * How many times to re-check for the chunk's row after scrolling the file in.
+ * GitHub renders each file's rows lazily once it enters the viewport, so the
+ * target row often isn't in the DOM on the first pass; we retry (breaking as
+ * soon as it appears) up to ~2s before falling back to the file container.
+ */
+const LINE_RETRIES = 12;
 /** Delay between line-row re-checks (ms). */
 const LINE_RETRY_MS = 160;
 /**
@@ -291,6 +296,34 @@ export function createPageDriver(
   }
 
   /**
+   * The row of the LOWEST-numbered rendered NEW-side line within
+   * `[startLine, endLine]` for file `hex` — the top of the chunk's changed code
+   * as actually shown in the diff. A structural chunk starts at its declaration
+   * line (e.g. `export function Scene` at line 50), but that line is usually
+   * unchanged and lives in a collapsed gap, so it is NOT a diff row; the chunk's
+   * first CHANGED line (the first hunk inside its span) is. Scrolling there shows
+   * the reviewer the chunk's actual diff instead of parking at the file top.
+   * Returns undefined until at least one of the chunk's rows has rendered.
+   */
+  function firstRenderedRowInRange(hex: string, startLine: number, endLine: number): Element | undefined {
+    let best: Element | undefined;
+    let bestLine = Infinity;
+    for (const cell of newSideCellsForFile(hex)) {
+      const raw = (cell as { getAttribute?: (n: string) => string | null }).getAttribute?.(
+        'data-line-number',
+      );
+      const ln = raw != null ? Number(raw) : NaN;
+      if (!Number.isFinite(ln) || ln < startLine || ln > endLine || ln >= bestLine) continue;
+      const row = (cell as { closest?: (s: string) => Element | null }).closest?.('tr');
+      if (row) {
+        best = row;
+        bestLine = ln;
+      }
+    }
+    return best;
+  }
+
+  /**
    * Mark every currently-rendered NEW-side row of file `hex` whose line falls in
    * `[startLine, endLine]` as focus (bright), skipping rows already marked.
    * Idempotent and re-runnable: called once up front and again from the row
@@ -424,9 +457,14 @@ export function createPageDriver(
       // it (retrying while virtualized rows render), else the file container.
       let target: Element = fileEl;
       const line = chunk?.line;
+      const endLine = chunk?.endLine ?? line;
       if (typeof line === 'number') {
+        // Prefer the chunk's first CHANGED row (its declaration line is usually
+        // an unchanged, collapsed line with no diff row); fall back to the exact
+        // line if the diff happens to render it. Retry while rows load lazily.
         for (let attempt = 0; attempt < LINE_RETRIES; attempt += 1) {
-          const row = findLineRow(doc, fileEl, hex, line);
+          const row =
+            firstRenderedRowInRange(hex, line, endLine ?? line) ?? findLineRow(doc, fileEl, hex, line);
           if (row) {
             target = row;
             break;
