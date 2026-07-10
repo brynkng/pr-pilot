@@ -11,6 +11,7 @@ import { GithubClient } from '../../../src/background/github/client.js';
 import type { TokenProvider } from '../../../src/background/github/auth.js';
 import {
   fetchCommits,
+  fetchFileContent,
   fetchFiles,
   fetchGitattributes,
   fetchRawPrData,
@@ -148,7 +149,58 @@ describe('fetchGitattributes', () => {
   });
 });
 
+describe('fetchFileContent', () => {
+  it('fetches raw file text at the ref via the raw Accept header', async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(textResponse('export const x = 1;'));
+    const text = await fetchFileContent(clientWith(fetchImpl), 'o', 'r', 'sha1', 'src/a.ts');
+    expect(text).toBe('export const x = 1;');
+    expect(String(fetchImpl.mock.calls[0]![0])).toContain('/contents/src/a.ts?ref=sha1');
+    const headers = (fetchImpl.mock.calls[0]![1] as RequestInit).headers as Record<string, string>;
+    expect(headers['Accept']).toBe('application/vnd.github.raw');
+  });
+
+  it('returns undefined on any failure (404 / symlink / too large) — content is best-effort', async () => {
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response('{"message":"Not Found"}', { status: 404 }));
+    expect(await fetchFileContent(clientWith(fetchImpl), 'o', 'r', 'sha1', 'x.ts')).toBeUndefined();
+  });
+});
+
 describe('fetchRawPrData (the U4 seam)', () => {
+  it('attaches full file content (at the head ref) for segmentable files only', async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation((url) => {
+      const u = String(url);
+      if (u.includes('/pulls/7/files')) {
+        return Promise.resolve(
+          jsonResponse([
+            { filename: 'src/x.ts', status: 'modified', patch: '@@', additions: 2, deletions: 1 },
+            { filename: 'img.png', status: 'added', additions: 0, deletions: 0 }, // no patch → skipped
+            { filename: 'gone.ts', status: 'removed', patch: '@@', additions: 0, deletions: 9 }, // removed → skipped
+          ]),
+        );
+      }
+      if (u.includes('/pulls/7/commits')) return Promise.resolve(jsonResponse([]));
+      if (u.includes('/contents/.gitattributes')) return Promise.resolve(new Response('{}', { status: 404 }));
+      if (u.includes('/contents/src/x.ts')) {
+        expect(u).toContain('ref=headsha123'); // pinned to the resolved head sha
+        return Promise.resolve(textResponse('export const x = 1;'));
+      }
+      if (u.endsWith('/pulls/7') || u.endsWith('/pulls/7?')) {
+        return Promise.resolve(jsonResponse({ number: 7, head: { sha: 'headsha123' } }));
+      }
+      throw new Error(`unexpected url ${u}`);
+    });
+
+    const data = await fetchRawPrData(clientWith(fetchImpl), 'o', 'r', 7);
+
+    expect(data.files.find((f) => f.path === 'src/x.ts')!.content).toBe('export const x = 1;');
+    // removed files (no head content) and patchless binaries are not fetched.
+    expect(data.files.find((f) => f.path === 'gone.ts')!.content).toBeUndefined();
+    expect(data.files.find((f) => f.path === 'img.png')!.content).toBeUndefined();
+  });
+
+
   it('assembles pr + files + commits + gitattributes', async () => {
     // Route by URL so files/commits/contents/pull resolve independently.
     const fetchImpl = vi.fn<typeof fetch>().mockImplementation((url) => {

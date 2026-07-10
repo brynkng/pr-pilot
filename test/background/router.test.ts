@@ -34,7 +34,7 @@ import {
 } from '../../src/background/github/pending-code.js';
 import type { PatTokenProvider } from '../../src/background/github/auth.js';
 import type { RawPrData } from '../../src/background/github/pulls.js';
-import type { GithubClient } from '../../src/background/github/client.js';
+import { GithubApiError, type GithubClient } from '../../src/background/github/client.js';
 import type { SubmitVerdictReviewParams } from '../../src/background/github/reviews.js';
 import type { NarrativeManifest, PullRequestRef } from '../../src/manifest-model/schema.js';
 import type { AnalysisInput } from '../../src/analysis/types.js';
@@ -139,6 +139,33 @@ describe('handleRequest (content↔SW round-trip)', () => {
     );
     expect('ok' in response && response.ok).toBe(false);
     if ('ok' in response && !response.ok) expect(response.error).toMatch(/rate limited/);
+  });
+
+  it('maps a 404 on the PR fetch to the install-gating state (App lacks repo access)', async () => {
+    // A GitHub App user-to-server token gets 404 (not 403) for a repo its
+    // installation does not cover — GitHub hides existence. Surface the
+    // actionable install prompt, not a bare "Not Found".
+    const deps: SwDeps = {
+      fetchRawPrData: async () => {
+        throw new GithubApiError(404, 'GitHub API 404 Not Found', '{"message":"Not Found"}');
+      },
+      analyze: async () => manifestFor(PR),
+      createClient: () => ({}) as unknown as GithubClient,
+      submitReview: async () => {
+        throw new Error('submitReview not expected in this test');
+      },
+    };
+    const response = await handleRequest(
+      { type: GET_MANIFEST, target: 'sw', coordinates: { owner: 'o', repo: 'r', number: 1 } },
+      deps,
+    );
+    expect('ok' in response && response.ok).toBe(false);
+    if ('ok' in response && !response.ok && 'appNotInstalled' in response) {
+      expect(response.appNotInstalled).toBe(true);
+      expect(response.error).toMatch(/isn't installed/i);
+    } else {
+      throw new Error('expected an appNotInstalled get-manifest response');
+    }
   });
 
   it('round-trips review state through storage (save then get)', async () => {

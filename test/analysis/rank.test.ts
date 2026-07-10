@@ -197,12 +197,72 @@ describe('rank — explainable scoring', () => {
     expect(refSignal.reason).toMatch(/not a call graph/i);
   });
 
+  it('counts references found in another chunk\'s code, not only its summary', () => {
+    const hub = withStats(makeChunk({ id: 'hub', path: 'src/session.ts', title: 'createSession' }), {
+      changedSymbols: ['createSession'],
+    });
+    // The reference appears ONLY in the consumer's source — nothing in its
+    // title/summary mentions it. Before code was added to the haystack this
+    // scored zero references.
+    const consumer = makeChunk({
+      id: 'c1',
+      path: 'src/routes.ts',
+      title: 'guard',
+      code: 'function guard() {\n  const s = createSession();\n  return s;\n}',
+    });
+
+    const { chunks } = rank([hub, consumer], { commitOrder: ['hub', 'c1'] });
+    const refSignal = chunks.find((c) => c.id === 'hub')!.signals.find((s) => s.id === 'within-pr-refs');
+
+    expect(refSignal).toBeDefined();
+    expect(refSignal!.reason).toMatch(/referenced by 1 other changed file/i);
+  });
+
   it('infers a renamed status from previousPath with a legible reason', () => {
     const renamed = makeChunk({ id: 'r', path: 'src/new-name.ts', previousPath: 'src/old-name.ts' });
     const { chunks } = rank([renamed], { commitOrder: ['r'] });
     const status = chunks[0]!.signals.find((s) => s.id === 'file-status')!;
     expect(status.kind).toBe('precise');
     expect(status.reason).toMatch(/renamed from src\/old-name\.ts to src\/new-name\.ts/i);
+  });
+
+  it('flags test↔source pairing as a precise signal on both files (even across dirs)', () => {
+    const source = makeChunk({ id: 's', path: 'src/session.ts' });
+    const test = makeChunk({ id: 't', path: '__tests__/session.test.ts' });
+    const lonely = makeChunk({ id: 'l', path: 'src/orphan.ts' });
+
+    const { chunks } = rank([source, test, lonely], { commitOrder: ['s', 't', 'l'] });
+    const pairingOf = (id: string) =>
+      chunks.find((c) => c.id === id)!.signals.find((sig) => sig.id === 'test-pairing');
+
+    // Source and its test each get the pairing signal, naming the counterpart.
+    expect(pairingOf('s')).toBeDefined();
+    expect(pairingOf('s')!.kind).toBe('precise');
+    expect(pairingOf('s')!.reason).toMatch(/alongside its test session\.test\.ts/i);
+    expect(pairingOf('t')).toBeDefined();
+    expect(pairingOf('t')!.reason).toMatch(/alongside the code it tests \(session\.ts\)/i);
+    // A file with no counterpart in the PR gets no pairing signal.
+    expect(pairingOf('l')).toBeUndefined();
+  });
+
+  it('boosts a chunk whose symbol is named in the commit messages (heuristic)', () => {
+    const chunk = withStats(makeChunk({ id: 'a', path: 'src/auth-flow.ts', title: 'refreshToken' }), {
+      changedSymbols: ['refreshToken'],
+    });
+
+    const withMsg = rank([chunk], {
+      commitOrder: ['a'],
+      commitMessages: ['fix(auth): make refreshToken retry on 401'],
+    });
+    const intent = withMsg.chunks[0]!.signals.find((s) => s.id === 'commit-intent');
+    expect(intent).toBeDefined();
+    expect(intent!.kind).toBe('heuristic');
+    expect(intent!.reason).toMatch(/named in the pr's commit messages/i);
+    expect(intent!.reason).toMatch(/heuristic name match/i);
+
+    // No commit messages → no commit-intent signal.
+    const withoutMsg = rank([chunk], { commitOrder: ['a'] });
+    expect(withoutMsg.chunks[0]!.signals.some((s) => s.id === 'commit-intent')).toBe(false);
   });
 });
 

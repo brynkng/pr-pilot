@@ -5,7 +5,11 @@
  *  - it is FALSE for other 403s, other statuses, and non-GithubApiError values.
  */
 import { describe, expect, it } from 'vitest';
-import { GithubApiError, isAppNotInstalledError } from '../../../src/background/github/client.js';
+import {
+  GithubApiError,
+  isAppNotInstalledError,
+  isNotFoundError,
+} from '../../../src/background/github/client.js';
 
 describe('isAppNotInstalledError', () => {
   it('is true for a 403 with "Resource not accessible by integration"', () => {
@@ -36,5 +40,19 @@ describe('isAppNotInstalledError', () => {
     expect(isAppNotInstalledError(new Error('Resource not accessible by integration'))).toBe(false);
     expect(isAppNotInstalledError(undefined)).toBe(false);
     expect(isAppNotInstalledError('403 not accessible by integration')).toBe(false);
+  });
+});
+
+describe('isNotFoundError', () => {
+  it('is true for a 404 GithubApiError (App has no access → GitHub hides existence)', () => {
+    const err = new GithubApiError(404, 'GitHub API 404 Not Found', '{"message":"Not Found"}');
+    expect(isNotFoundError(err)).toBe(true);
+  });
+
+  it('is false for non-404 statuses and non-GithubApiError values', () => {
+    expect(isNotFoundError(new GithubApiError(403, 'forbidden', ''))).toBe(false);
+    expect(isNotFoundError(new GithubApiError(500, 'server error', ''))).toBe(false);
+    expect(isNotFoundError(new Error('Not Found'))).toBe(false);
+    expect(isNotFoundError(undefined)).toBe(false);
   });
 });

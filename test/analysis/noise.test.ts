@@ -22,7 +22,8 @@ import {
 } from '../../src/analysis/noise.js';
 import { ensureGrammars, __resetGrammarCacheForTests } from '../../src/analysis/segment.js';
 import type { AnalysisFile } from '../../src/analysis/types.js';
-import { fsGrammarLoader } from './_grammars.js';
+import { __setAstGrepWasmBytesLoaderForTests } from '../../src/analysis/astgrep.js';
+import { fsGrammarLoader, fsAstGrepWasmBytes } from './_grammars.js';
 
 function file(partial: Partial<AnalysisFile> & Pick<AnalysisFile, 'path'>): AnalysisFile {
   return { status: 'modified', additions: 0, deletions: 0, ...partial };
@@ -37,6 +38,7 @@ function modifyPatch(oldLines: string[], newLines: string[]): string {
 let languages: ReadonlySet<string>;
 beforeAll(async () => {
   __resetGrammarCacheForTests();
+  __setAstGrepWasmBytesLoaderForTests(fsAstGrepWasmBytes);
   languages = await ensureGrammars(fsGrammarLoader);
 });
 

@@ -13,10 +13,11 @@ import {
   runAnalysis,
 } from '../../src/offscreen/index.js';
 import { __resetGrammarCacheForTests } from '../../src/analysis/segment.js';
+import { __setAstGrepWasmBytesLoaderForTests } from '../../src/analysis/astgrep.js';
 import { validateManifest } from '../../src/manifest-model/validate.js';
 import type { Chunk, NarrativeSequence } from '../../src/manifest-model/schema.js';
 import type { AnalysisInput, RankFn } from '../../src/analysis/types.js';
-import { fsGrammarLoader } from '../analysis/_grammars.js';
+import { fsGrammarLoader, fsAstGrepWasmBytes } from '../analysis/_grammars.js';
 
 /** Build a unified-diff patch adding every line of `content`. */
 function added(content: string): string {
@@ -89,7 +90,10 @@ function sampleInput(): AnalysisInput {
 }
 
 describe('runAnalysis (segment → noise → inject rank → manifest)', () => {
-  beforeEach(() => __resetGrammarCacheForTests());
+  beforeEach(() => {
+    __resetGrammarCacheForTests();
+    __setAstGrepWasmBytesLoaderForTests(fsAstGrepWasmBytes);
+  });
 
   it('assembles a manifest that passes U1 validation', async () => {
     const manifest = await runAnalysis(sampleInput(), fakeRank, fsGrammarLoader);

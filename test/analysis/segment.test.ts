@@ -17,7 +17,8 @@ import {
   ensureGrammars,
 } from '../../src/analysis/segment.js';
 import type { AnalysisFile } from '../../src/analysis/types.js';
-import { fsGrammarLoader } from './_grammars.js';
+import { __setAstGrepWasmBytesLoaderForTests } from '../../src/analysis/astgrep.js';
+import { fsGrammarLoader, fsAstGrepWasmBytes } from './_grammars.js';
 
 /** Build a unified-diff patch that adds every line of `content` (new file). */
 function addedFilePatch(content: string): string {
@@ -69,6 +70,32 @@ describe('reconstructNewContent', () => {
     const { fromPatch } = reconstructNewContent(file({ path: 'x.bin' }));
     expect(fromPatch).toBe(false);
   });
+
+  it('maps each reconstructed line to its TRUE new-file line via the hunk header', () => {
+    // New side starts at line 10; a removed line consumes no new-file line.
+    const patch = [
+      '@@ -1,2 +10,3 @@',
+      ' const kept = 1;', // context  → new line 10
+      '-const gone = 2;', // removed  → (no new line)
+      '+const added = 3;', // added   → new line 11
+      '+const more = 4;', // added    → new line 12
+    ].join('\n');
+    const { text, lineMap } = reconstructNewContent(file({ path: 'x.ts', patch }));
+    expect(text).toBe('const kept = 1;\nconst added = 3;\nconst more = 4;');
+    expect(lineMap).toEqual([10, 11, 12]);
+  });
+
+  it('resets the new-file counter at each hunk header', () => {
+    const patch = [
+      '@@ -1,1 +1,1 @@',
+      '+first',
+      '@@ -20,1 +30,2 @@',
+      '+twentieth',
+      '+thirty-first',
+    ].join('\n');
+    const { lineMap } = reconstructNewContent(file({ path: 'x.ts', patch }));
+    expect(lineMap).toEqual([1, 30, 31]);
+  });
 });
 
 describe('contentHash (raw bytes, KTD5)', () => {
@@ -83,7 +110,10 @@ describe('contentHash (raw bytes, KTD5)', () => {
 });
 
 describe('segment (structural, WASM)', () => {
-  beforeEach(() => __resetGrammarCacheForTests());
+  beforeEach(() => {
+    __resetGrammarCacheForTests();
+    __setAstGrepWasmBytesLoaderForTests(fsAstGrepWasmBytes);
+  });
 
   it('segments a TS file into imports + per-declaration chunks', async () => {
     const source = [
@@ -100,7 +130,7 @@ describe('segment (structural, WASM)', () => {
       '',
       'const helper = () => 42;',
     ].join('\n');
-    const f = file({ path: 'src/reader.ts', patch: addedFilePatch(source), additions: 12 });
+    const f = file({ path: 'src/reader.ts', patch: addedFilePatch(source), content: source, additions: 12 });
 
     const chunks = await segment([f], { grammarLoader: fsGrammarLoader });
 
@@ -124,9 +154,105 @@ describe('segment (structural, WASM)', () => {
     }
   });
 
+  it('folds leading comments into the following declaration (no comment-only chunks)', async () => {
+    const source = [
+      '// This is a helper.',
+      '// It adds one.',
+      'export function addOne(n: number): number {',
+      '  return n + 1;',
+      '}',
+      '',
+      'export const answer = 42;',
+    ].join('\n');
+    const f = file({ path: 'src/x.ts', patch: addedFilePatch(source), content: source, additions: 7 });
+
+    const chunks = await segment([f], { grammarLoader: fsGrammarLoader });
+
+    const titles = chunks.map((c) => c.title);
+    // The multi-line comment did NOT become its own line-by-line chunks.
+    expect(titles).not.toContain('comment');
+    expect(titles).toContain('export function addOne');
+    expect(titles).toContain('export answer');
+    expect(chunks).toHaveLength(2);
+
+    // The comment reads as part of the function unit: carried in its code, and
+    // the chunk starts at the comment's line (1-based new-file line).
+    const fn = chunks.find((c) => c.title === 'export function addOne')!;
+    expect(fn.code).toContain('This is a helper.');
+    expect(fn.code).toContain('It adds one.');
+    expect(fn.line).toBe(1);
+    expect(fn.endLine).toBe(5);
+  });
+
+  it('attaches per-chunk status, change size, and declared symbols for the ranker', async () => {
+    const source = [
+      'export function addOne(n: number): number {',
+      '  return n + 1;',
+      '}',
+      '',
+      'export function double(n: number): number {',
+      '  return n * 2;',
+      '}',
+    ].join('\n');
+    const f = file({ path: 'src/math.ts', patch: addedFilePatch(source), content: source, additions: 7 });
+
+    const chunks = await segment([f], { grammarLoader: fsGrammarLoader });
+    const addOne = chunks.find((c) => c.title === 'export function addOne')!;
+    const double = chunks.find((c) => c.title === 'export function double')!;
+
+    // File-level GitHub status flows onto every chunk (was missing → always "modified").
+    expect(addOne.status).toBe('added');
+    expect(double.status).toBe('added');
+    // Each chunk declares its OWN symbol (not the filename), so the within-PR
+    // reference heuristic differs per chunk instead of repeating identically.
+    expect(addOne.changedSymbols).toEqual(['addOne']);
+    expect(double.changedSymbols).toEqual(['double']);
+    // Per-chunk additions are counted from the diff span (each function is 3 lines),
+    // not the whole file's total — so two chunks of one file can score differently.
+    expect(addOne.additions).toBe(3);
+    expect(double.additions).toBe(3);
+  });
+
+  it('parses the FULL file and keeps only the declarations the diff touched', async () => {
+    // Two functions exist in the file, but the diff only changes the second.
+    const source = [
+      'export function untouched(n: number): number {',
+      '  return n;',
+      '}',
+      '',
+      'export function touched(n: number): number {',
+      '  return n * 2;',
+      '}',
+    ].join('\n');
+    // Patch touches only line 6 (inside `touched`). The patch is just the
+    // changed-line oracle; the AST comes from `content` (the full file).
+    const patch = [
+      '@@ -5,2 +5,3 @@',
+      ' export function touched(n: number): number {',
+      '+  return n * 2;',
+      ' }',
+    ].join('\n');
+    const f = file({ path: 'src/pair.ts', status: 'modified', patch, content: source, additions: 1 });
+
+    const chunks = await segment([f], { grammarLoader: fsGrammarLoader });
+
+    // Only the touched function becomes a chunk; the untouched one is dropped —
+    // and it is a REAL whole-function declaration, not an orphaned statement.
+    expect(chunks).toHaveLength(1);
+    const only = chunks[0]!;
+    expect(only.title).toBe('export function touched');
+    expect(only.changedSymbols).toEqual(['touched']);
+    expect(only.additions).toBe(1);
+    expect(only.line).toBe(5);
+    expect(only.endLine).toBe(7);
+    // Code is the whole function from the real file, not the diff fragment.
+    expect(only.code).toContain('export function touched');
+    expect(only.code).toContain('return n * 2;');
+  });
+
   it('segments JSON via the json grammar (single object → structural chunk)', async () => {
     const source = '{\n  "name": "x",\n  "version": "1.0.0"\n}';
-    const f = file({ path: 'data/config.json', patch: addedFilePatch(source), additions: 4 });
+    const f = file({ path: 'data/config.json', patch: addedFilePatch(source), content: source, additions: 4 });
     const chunks = await segment([f], { grammarLoader: fsGrammarLoader });
     expect(chunks.length).toBeGreaterThanOrEqual(1);
     expect(chunks[0]!.path).toBe('data/config.json');
@@ -150,10 +276,15 @@ describe('segment (structural, WASM)', () => {
     expect(chunks[0]!.title).toBe('assets/logo.png');
   });
 
-  it('degrades ALL files to text when no grammar loader is supplied (no crash)', async () => {
+  it('degrades to a whole-file text chunk when no grammar is available (no crash)', async () => {
+    // With no available grammar for the language, segmentation must fall back to
+    // a single whole-file chunk. Exercised via segmentFile with an EMPTY grammar
+    // set (the real no-loader path) — the module-level grammar runtime is a
+    // once-per-process singleton, so we can't rely on a global "unregistered"
+    // state here.
     const source = 'export function a(){ return 1; }\nexport function b(){ return 2; }';
     const f = file({ path: 'src/a.ts', patch: addedFilePatch(source), additions: 2 });
-    const chunks = await segment([f]); // no grammarLoader
+    const chunks = await segmentFile(f, new Set());
     expect(chunks).toHaveLength(1); // whole-file fallback
     expect(chunks[0]!.title).toBe('src/a.ts');
   });
@@ -165,6 +296,7 @@ describe('segment (structural, WASM)', () => {
       previousPath: 'src/old.ts',
       status: 'renamed',
       patch: addedFilePatch(source),
+      content: source,
     });
     const [chunk] = await segmentFile(f, await ensureGrammars(fsGrammarLoader));
     expect(chunk!.previousPath).toBe('src/old.ts');
