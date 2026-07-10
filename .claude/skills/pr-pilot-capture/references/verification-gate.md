@@ -20,12 +20,21 @@ Show ALL drafted entries as ONE compact list — not one prompt per entry
 [2] src/queue/worker.ts (file-level)
     Chosen: Process retries with exponential backoff
     Confidence: 0.5
+
+[3] src/render/Scene.tsx:40-58 (renderFrame)
+    ★ Important — this is the actual point of the PR
+    Note: everything else in this diff is mechanical churn from the rename
 ```
 
 Do NOT show the full rationale/blastRadius/reversibility text in this
 summary view — those are for the reviewer's extension later, not for the
 author's confirm pass. If the author wants to see more before deciding, show
 the full entry for just that one on request; don't default to it.
+
+After the numbered list, ask ONE more question (not per-entry): "Any
+whole-PR note for reviewers?" — a single freeform line or two, or "no". This
+becomes the intent file's root `note` (no anchor, no per-entry action);
+skip writing it if the author declines.
 
 ## Per-entry actions
 
@@ -34,7 +43,8 @@ Ask, in one pass, for a decision on EACH numbered entry:
 - **keep** — ships exactly as drafted.
 - **edit `<field>`: `<new value>`** — the author's correction replaces that
   field verbatim. Common edits: tightening `chosen`, adding a rejected
-  alternative the signals missed, correcting a wrong anchor.
+  alternative the signals missed, correcting a wrong anchor, toggling
+  `important`, or adding/editing a `note`.
 - **drop** — discarded; never written, not even as a low-confidence entry.
 
 A single free-form reply covering multiple entries (e.g. "keep 1, drop 2,

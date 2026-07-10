@@ -13,6 +13,14 @@ provenance from `structural` to `authored`; see
 `pr-pilot/src/manifest-model/schema.ts` and
 `pr-pilot/src/analysis/enrich.ts`).
 
+Beyond structured decisions, this skill also captures the author's cheaper,
+higher-signal **annotations**: marking an anchored section **important**
+(pins it above the reviewer's safe stop, overrides noise demotion), a
+freeform **note** on any anchored section (distinct from a decision — no
+chosen/rationale scaffolding), and a single freeform **whole-PR note**. These
+merge onto `IntentEntry.important`/`IntentEntry.note` and the root
+`IntentFile.note` (see `pr-pilot/src/manifest-model/intent.ts`).
+
 This skill only ever **writes the intent file**. It does not open the PR, run
 review, or touch anything else in the working tree.
 
@@ -75,10 +83,28 @@ For each signal (or cluster of related signals), draft one candidate entry:
   support this draft. Lower confidence for inferred rationale, higher for a
   literal "instead of X, did Y because Z" commit message.
 - **`unit`** — the correlated plan unit id, if Step 1.6 found one.
+- **`important`** (optional boolean) — set `true` only when the AUTHOR tells
+  you a section is the point of the PR, or you find an explicit signal for it
+  (e.g. a commit message flagging "this is the real change" / "everything
+  else here is mechanical"). Never infer importance from ranking heuristics
+  (additions/complexity) — that is the structural ranker's job; this field is
+  purely the author's judgment call. When in doubt, ask rather than guess.
+- **`note`** (optional string) — a freeform aside distinct from `decision`:
+  "ignore the test churn", "this file is a temporary shim, the real fix is in
+  the follow-up." Only set it from something the author actually said (a
+  commit message, a direct answer at the gate) — never fabricate a note to
+  fill the field.
 
 Resolve `capturedAgainst`: `owner`/`repo` (from the git remote), `baseSha`
 (merge-base with the PR's target branch), `headSha` (current `HEAD`), and
 `headBranch` (current branch name).
+
+Separately, ask the author (once, at the end of drafting) whether they want a
+**whole-PR note** — a single freeform sentence or two that will render as a
+banner at the top of the reviewer's reader (e.g. "This PR is split from
+#123; part 2 lands the actual behavior change"). This becomes the intent
+file's root `note` (Step 4) — it is NOT an entry and has no anchor. Leave it
+unset if the author has nothing to add; do not manufacture one.
 
 ## Step 3 — HITL verification gate (never skip)
 
@@ -88,8 +114,9 @@ gate is what converts a guess into something the author signed off on.
 
 Present the drafted entries as a **compact confirm/correct list** — target
 under ~30 seconds of the author's attention. For each entry, show only:
-the anchor (path + line range/symbol), the one-line `chosen`, and (if
-present) the rejected alternative. Ask, per entry:
+the anchor (path + line range/symbol), the one-line `chosen`, (if present)
+the rejected alternative, and (if drafted) the `important` flag and/or
+`note`. Ask, per entry:
 
 - **Keep as-is** — ships unchanged.
 - **Correct** — the author edits any field inline; use their correction
@@ -110,18 +137,27 @@ Build the `IntentFile` (schema in
 {
   "schemaVersion": 1,
   "capturedAgainst": { "owner": "...", "repo": "...", "baseSha": "...", "headSha": "...", "headBranch": "..." },
-  "entries": [ /* verified entries from Step 3 */ ]
+  "entries": [ /* verified entries from Step 3, each optionally carrying important/note */ ],
+  "note": "optional whole-PR note, if the author gave one"
 }
 ```
 
 - Derive the filename with the SAME slug rule the extension uses
   (`branchToSlug` in `intent.ts`: lowercase, non-alphanumeric runs collapsed
   to a single `-`): `docs/intent/<slug>.json`.
-- **If the file already exists for this branch**, merge rather than
-  overwrite: keep prior entries whose anchors still make sense, replace
-  entries whose anchor now matches a newly-drafted one (same `path` +
-  overlapping `lines`/`symbol`), and append genuinely new ones. Re-running
-  the skill on the same branch should converge, not duplicate.
+- **This is a two-writer file** (this skill AND the extension's in-panel
+  author mode both write it — see the extension's export/apply reconcile).
+  **If the file already exists for this branch, UNION rather than
+  overwrite**, keyed by anchor identity (`path` + optional `symbol`/`lines`):
+  keep prior entries whose anchors still make sense, merge field-wise into
+  the entry sharing an anchor with a newly-drafted one (this run's fields —
+  including `important`/`note` — win on a shared field; fields THIS run
+  doesn't touch, including ones the extension's author mode set, are
+  preserved verbatim, not dropped), and append genuinely new entries. Do the
+  same for the root `note`: only overwrite it when this run drafted one;
+  otherwise leave an existing root `note` untouched. Re-running the skill on
+  the same branch should converge, not duplicate, and must never clobber the
+  other writer's annotations.
 - Write the file, then **validate it** with `parseIntentFile` /
   `validateIntentFile` from
   `pr-pilot/src/manifest-model/intent-validate.ts` as the
