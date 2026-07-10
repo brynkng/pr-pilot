@@ -99,6 +99,19 @@ export function isAppNotInstalledError(err: unknown): boolean {
   );
 }
 
+/**
+ * True when `err` is a GitHub **404 Not Found**. For a GitHub App user-to-server
+ * token this is the *other* face of "no access": GitHub returns 404 (not 403) for
+ * a repo/PR the app's installation does not cover, to avoid leaking existence. On
+ * the initial PR fetch — where the user is literally viewing the PR in the
+ * browser — a 404 therefore means the app is not installed on (or not granted
+ * access to) this repository, so the caller can render the same actionable
+ * install-gating state rather than a bare "Not Found".
+ */
+export function isNotFoundError(err: unknown): boolean {
+  return err instanceof GithubApiError && err.status === 404;
+}
+
 const DEFAULTS = {
   maxConcurrency: 6,
   timeoutMs: 25_000,
@@ -373,7 +386,16 @@ export class GithubClient {
       body = '';
     }
     const snippet = scrub(body).slice(0, 500);
-    const message = scrub(`GitHub API ${response.status} ${response.statusText}: ${body}`).slice(0, 600);
+    // Omit the body from the surfaced message when it is an opaque HTML error
+    // page (e.g. GitHub's 5xx "unicorn" page) — dumping markup is noise. JSON/
+    // text bodies carry GitHub's useful `message`, so keep them (scrubbed). Add
+    // a retry hint for 5xx, which are transient server-side failures.
+    const isHtml = /^\s*<(?:!doctype|html)/i.test(body);
+    const includeBody = !isHtml && body.trim().length > 0;
+    const hint = response.status >= 500 ? ' (temporary GitHub server error — reload to retry)' : '';
+    const message = scrub(
+      `GitHub API ${response.status} ${response.statusText}${includeBody ? `: ${body}` : ''}${hint}`,
+    ).slice(0, 600);
     return new GithubApiError(response.status, message, snippet);
   }
 
