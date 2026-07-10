@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "capturedAgainst": {
+    "owner": "brynkng",
+    "repo": "pr-pilot",
+    "baseSha": "c035a9343d93a064ef121519453456e29c880fb4",
+    "headSha": "0b61b2a94aab67a0eff0734e7c044593eb956ee3",
+    "headBranch": "feat/author-mode-annotations"
+  },
+  "entries": [
+    {
+      "anchor": {
+        "path": "src/content/ui/author-mode.ts",
+        "symbol": "reconcileIntentFiles",
+        "lines": [189, 189]
+      },
+      "decision": {
+        "chosen": "On export, union author-mode edits into the existing committed intent file by anchor identity (path + symbol/lines).",
+        "alternativesRejected": [
+          {
+            "description": "Overwrite the file with local-edits-only on export.",
+            "reason": "Would clobber the other writer (the /pr-pilot-capture skill); docs/intent/<branch>.json is a two-writer file."
+          }
+        ],
+        "rationale": "Both the extension's author mode and the capture skill write the same intent file, so export must merge rather than replace to preserve the other writer's annotations."
+      },
+      "confidence": 0.85,
+      "unit": "R6"
+    },
+    {
+      "anchor": {
+        "path": "src/background/index.ts",
+        "symbol": "buildManifest",
+        "lines": [150, 175]
+      },
+      "decision": {
+        "chosen": "buildManifest returns { manifest, intentFile } so the service worker can surface the committed intent file back to the content script.",
+        "alternativesRejected": [
+          {
+            "description": "Return a bare NarrativeManifest.",
+            "reason": "Author-mode export then had no existing file to reconcile against and always emitted local-edits-only."
+          }
+        ],
+        "rationale": "The SW already fetched docs/intent/<branch>.json for analysis but never surfaced it back, starving the export reconcile."
+      },
+      "confidence": 0.8,
+      "unit": "R6"
+    }
+  ]
+}
