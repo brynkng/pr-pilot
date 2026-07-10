@@ -455,7 +455,7 @@ function showFailureNotice(doc: Document): void {
         'text-align:center;box-shadow:0 1px 6px rgba(0,0,0,.35);',
     );
     bar.textContent =
-      'PR Narrative Reader — GitHub’s device page returned an error. This usually happens after ' +
+      'PR Pilot — GitHub’s device page returned an error. This usually happens after ' +
       'several rapid attempts; wait a minute, then click “Connect GitHub” again.';
     doc.body.appendChild(bar);
   } catch {

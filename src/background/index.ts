@@ -375,11 +375,11 @@ export async function handleOptionsRequest(
   deps: SwDeps = productionDeps(),
 ): Promise<StartDeviceFlowResponse | GetDeviceFlowStatusResponse | GetAuthStateResponse> {
   switch (request.type) {
-    case 'pr-narrative-reader/start-device-flow':
+    case 'pr-pilot/start-device-flow':
       return startDeviceFlow(request, deps);
-    case 'pr-narrative-reader/device-flow-status':
+    case 'pr-pilot/device-flow-status':
       return { ok: true, status: deviceFlowSession?.status ?? { state: 'idle' } };
-    case 'pr-narrative-reader/get-auth-state': {
+    case 'pr-pilot/get-auth-state': {
       const token = await resolveDeviceFlowDeps(deps).tokenProvider.getToken();
       return { ok: true, connected: token !== undefined };
     }
@@ -436,7 +436,7 @@ export async function handleRequest(
 > {
   try {
     switch (request.type) {
-      case 'pr-narrative-reader/get-manifest': {
+      case 'pr-pilot/get-manifest': {
         try {
           const manifest = await buildManifest(request.coordinates, deps);
           return { ok: true, manifest };
@@ -453,7 +453,7 @@ export async function handleRequest(
             const response: GetManifestResponse = {
               ok: false,
               error:
-                "The PR Narrative Reader GitHub App isn't installed on this repository, or its " +
+                "The PR Pilot GitHub App isn't installed on this repository, or its " +
                 'installation doesn’t include it. Install or configure it (an org admin may need to), ' +
                 'then reload — or paste a fine-grained token in the extension popup instead.',
               appNotInstalled: true,
@@ -465,22 +465,22 @@ export async function handleRequest(
           throw err;
         }
       }
-      case 'pr-narrative-reader/get-review-state': {
+      case 'pr-pilot/get-review-state': {
         const state = (await loadReviewState(request.pr)) ?? { verdicts: [] };
         return { ok: true, state };
       }
-      case 'pr-narrative-reader/save-review-state': {
+      case 'pr-pilot/save-review-state': {
         await saveReviewState(request.pr, { verdicts: request.verdicts });
         return { ok: true };
       }
-      case 'pr-narrative-reader/submit-review': {
+      case 'pr-pilot/submit-review': {
         // submitVerdictReview never throws for an expected failure — it returns a
         // typed result that preserves verdicts (head-moved / failed). An
         // UNEXPECTED throw still lands in the catch below as { ok:false }.
         const result = await submitReviewForRequest(request, deps);
         return { ok: true, result };
       }
-      case 'pr-narrative-reader/get-pending-device-code': {
+      case 'pr-pilot/get-pending-device-code': {
         // The content script cannot read the trusted-only chrome.storage.local
         // (the token store pins it to TRUSTED_CONTEXTS), so the SW — a trusted
         // context — reads the pending display user_code and hands ONLY that short

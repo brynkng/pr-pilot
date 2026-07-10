@@ -14,7 +14,7 @@ import type { NarrativeManifest } from '../manifest-model/schema.js';
 import type { AnalysisInput } from '../analysis/types.js';
 
 /** Message type discriminator for the analysis request. */
-export const ANALYZE_PR_MESSAGE = 'pr-narrative-reader/analyze-pr' as const;
+export const ANALYZE_PR_MESSAGE = 'pr-pilot/analyze-pr' as const;
 
 /**
  * The request the service worker sends to the offscreen document. `target`

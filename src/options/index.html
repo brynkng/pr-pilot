@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <link rel="icon" type="image/png" sizes="32x32" href="../icons/icon-32.png" />
     <link rel="icon" type="image/png" sizes="16x16" href="../icons/icon-16.png" />
-    <title>PR Narrative Reader — Sign in</title>
+    <title>PR Pilot — Sign in</title>
     <!--
       Credential-entry surface (KTD2). This page runs in the EXTENSION context
       (options page / action popup), never in the content script, so nothing here
@@ -405,7 +405,7 @@
   <body data-connected="loading">
     <header class="app-header">
       <img src="../icons/icon-48.png" alt="" />
-      <h1>PR Narrative Reader</h1>
+      <h1>PR Pilot</h1>
       <span id="connection-state" class="connection" data-connected="false" role="status" aria-live="polite">
         Checking…
       </span>
@@ -423,7 +423,7 @@
       <details class="disclosure">
         <summary>How it works</summary>
         <p>
-          This uses the <strong>PR Narrative Reader GitHub App</strong> via <strong>Device Flow</strong>:
+          This uses the <strong>PR Pilot GitHub App</strong> via <strong>Device Flow</strong>:
           you approve on a GitHub authorize page, and the resulting token is stored in
           <code>chrome.storage.local</code> (trusted contexts only), read only by the extension's
           service worker, and refreshed silently before it expires.

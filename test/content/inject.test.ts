@@ -147,7 +147,7 @@ describe('renderManifest (U6 Reader UI seam)', () => {
     // U6 replaces the U2 placeholder: the Reader header + the single chunk's
     // title/path render via textContent. (Detailed behavior lives in the
     // test/content/ui/ suites; here we just prove the seam mounts the UI.)
-    expect(text).toContain('PR Narrative Reader');
+    expect(text).toContain('PR Pilot');
     expect(text).toContain('octocat/hello-world #42');
     expect(text).toContain('Entry point'); // chunk title
     expect(text).toContain('src/index.ts'); // chunk path
@@ -164,7 +164,7 @@ describe('renderManifest (U6 Reader UI seam)', () => {
     expect(parts.length).toBeGreaterThanOrEqual(1);
     // And the reader is still present (its header text renders).
     expect(root.collectText()).toContain('Your verdict for this chunk');
-    expect(root.collectText()).toContain('PR Narrative Reader');
+    expect(root.collectText()).toContain('PR Pilot');
   });
 });
 
@@ -316,9 +316,9 @@ describe('mountOverlay (content↔SW round-trip)', () => {
       async sendMessage(): Promise<GetManifestResponse> {
         return {
           ok: false,
-          error: "The PR Narrative Reader GitHub App isn't installed on this repository. Ask an org admin to install it.",
+          error: "The PR Pilot GitHub App isn't installed on this repository. Ask an org admin to install it.",
           appNotInstalled: true,
-          installUrl: 'https://github.com/apps/pr-narrative-reader/installations/new',
+          installUrl: 'https://github.com/apps/pr-pilot/installations/new',
         };
       },
       async getReviewState(): Promise<GetReviewStateResponse> {
@@ -336,7 +336,7 @@ describe('mountOverlay (content↔SW round-trip)', () => {
     const links = findByAttr(root as unknown as FakeElement, 'part', 'install-link');
     expect(links.length).toBe(1);
     expect(links[0]!.getAttribute('href')).toBe(
-      'https://github.com/apps/pr-narrative-reader/installations/new',
+      'https://github.com/apps/pr-pilot/installations/new',
     );
   });
 

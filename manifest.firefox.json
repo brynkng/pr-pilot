@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "name": "PR Narrative Reader",
+  "name": "PR Pilot",
   "version": "0.1.0",
   "description": "Turns a bare GitHub PR into a prioritized, navigable narrative computed entirely client-side.",
   "permissions": ["storage"],
@@ -10,7 +10,7 @@
   },
   "browser_specific_settings": {
     "gecko": {
-      "id": "pr-narrative-reader@chartbeat.dev",
+      "id": "pr-pilot@chartbeat.dev",
       "strict_min_version": "121.0"
     }
   },
@@ -41,7 +41,7 @@
     "128": "icons/icon-128.png"
   },
   "action": {
-    "default_title": "PR Narrative Reader",
+    "default_title": "PR Pilot",
     "default_popup": "options/index.html",
     "default_icon": {
       "16": "icons/icon-16.png",

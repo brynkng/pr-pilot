@@ -1,5 +1,5 @@
 {
-  "name": "pr-narrative-reader",
+  "name": "pr-pilot",
   "version": "0.1.0",
   "description": "Chrome (MV3) extension that turns a bare GitHub PR into a prioritized, navigable narrative computed entirely client-side.",
   "type": "module",

@@ -198,7 +198,7 @@ function enrichIntentInto(chunks: Chunk[], rawIntent: string): Chunk[] {
   const result = parseIntentFile(rawIntent);
   if (!result.valid) {
     console.warn(
-      `pr-narrative-reader: ignoring malformed docs/intent file (${result.issues.length} issue(s)): ` +
+      `pr-pilot: ignoring malformed docs/intent file (${result.issues.length} issue(s)): ` +
         result.issues.map((i) => `${i.path || '<root>'}: ${i.message}`).join('; '),
     );
     return chunks;

@@ -99,9 +99,9 @@ describe('resolveAppSlug', () => {
 describe('saveAppSlugOverride', () => {
   it('stores a trimmed slug', async () => {
     const storage = new MemStorage();
-    await saveAppSlugOverride('  pr-narrative-reader  ', storage);
+    await saveAppSlugOverride('  pr-pilot  ', storage);
     expect((await storage.get(APP_SLUG_OVERRIDE_STORAGE_KEY))[APP_SLUG_OVERRIDE_STORAGE_KEY]).toBe(
-      'pr-narrative-reader',
+      'pr-pilot',
     );
   });
 

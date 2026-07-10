@@ -16,10 +16,10 @@ import type { NarrativeManifest, PullRequestRef, ReviewVerdict } from '../manife
 import type { SubmitVerdictReviewResult } from './github/reviews.js';
 
 /** Discriminators for every content→SW message. */
-export const GET_MANIFEST = 'pr-narrative-reader/get-manifest' as const;
-export const GET_REVIEW_STATE = 'pr-narrative-reader/get-review-state' as const;
-export const SAVE_REVIEW_STATE = 'pr-narrative-reader/save-review-state' as const;
-export const SUBMIT_REVIEW = 'pr-narrative-reader/submit-review' as const;
+export const GET_MANIFEST = 'pr-pilot/get-manifest' as const;
+export const GET_REVIEW_STATE = 'pr-pilot/get-review-state' as const;
+export const SAVE_REVIEW_STATE = 'pr-pilot/save-review-state' as const;
+export const SUBMIT_REVIEW = 'pr-pilot/submit-review' as const;
 /**
  * Content→SW: the `device-autofill` content script asks the service worker for
  * the pending display `user_code` (zero-typing connect). The SW is a trusted
@@ -28,7 +28,7 @@ export const SUBMIT_REVIEW = 'pr-narrative-reader/submit-review' as const;
  * brokers the code. ONLY the short display code (e.g. `WDJB-MJHT`) is ever
  * returned — never the secret `device_code`.
  */
-export const GET_PENDING_DEVICE_CODE = 'pr-narrative-reader/get-pending-device-code' as const;
+export const GET_PENDING_DEVICE_CODE = 'pr-pilot/get-pending-device-code' as const;
 
 /**
  * Discriminators for the options→SW channel (GitHub Device Flow sign-in).
@@ -36,9 +36,9 @@ export const GET_PENDING_DEVICE_CODE = 'pr-narrative-reader/get-pending-device-c
  * content→SW traffic: the content script does device work through neither, and
  * device flow must run in the SW (the only context that persists the token).
  */
-export const START_DEVICE_FLOW = 'pr-narrative-reader/start-device-flow' as const;
-export const GET_DEVICE_FLOW_STATUS = 'pr-narrative-reader/device-flow-status' as const;
-export const GET_AUTH_STATE = 'pr-narrative-reader/get-auth-state' as const;
+export const START_DEVICE_FLOW = 'pr-pilot/start-device-flow' as const;
+export const GET_DEVICE_FLOW_STATUS = 'pr-pilot/device-flow-status' as const;
+export const GET_AUTH_STATE = 'pr-pilot/get-auth-state' as const;
 
 /**
  * PR coordinates the content script derives from the page and sends to the SW.

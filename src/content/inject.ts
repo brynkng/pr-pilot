@@ -50,7 +50,7 @@ import {
 } from './ui/index.js';
 
 /** The id of the shadow-DOM host element the overlay mounts into. */
-export const OVERLAY_HOST_ID = 'pr-narrative-reader-root';
+export const OVERLAY_HOST_ID = 'pr-pilot-root';
 
 /** Data attribute recording which PR view the current overlay was mounted for. */
 export const MOUNTED_PR_ATTR = 'data-prnr-pr';
@@ -312,7 +312,7 @@ export function renderInstallGate(
     anchor.setAttribute('target', '_blank');
     anchor.setAttribute('rel', 'noopener noreferrer');
     anchor.setAttribute('part', 'install-link');
-    anchor.textContent = 'Install the PR Narrative Reader GitHub App';
+    anchor.textContent = 'Install the PR Pilot GitHub App';
     linkP.appendChild(anchor);
     body.appendChild(linkP);
   }
@@ -441,10 +441,10 @@ export async function mountOverlay(
       // Install-gating (U3.1): show an actionable prompt (+ install link if any).
       renderInstallGate(root, response.error, response.installUrl);
     } else {
-      renderStatus(root, `PR Narrative Reader could not analyze this PR: ${response.error}`);
+      renderStatus(root, `PR Pilot could not analyze this PR: ${response.error}`);
     }
   } catch (err) {
-    renderStatus(root, `PR Narrative Reader error: ${err instanceof Error ? err.message : String(err)}`);
+    renderStatus(root, `PR Pilot error: ${err instanceof Error ? err.message : String(err)}`);
   }
   return true;
 }
