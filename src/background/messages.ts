@@ -31,6 +31,15 @@ export const SUBMIT_REVIEW = 'pr-pilot/submit-review' as const;
 export const GET_PENDING_DEVICE_CODE = 'pr-pilot/get-pending-device-code' as const;
 
 /**
+ * Popup→content discriminator: ask the content script on a specific tab to
+ * force-open the overlay for the PR it is on, bypassing the auto-open
+ * preference. Carries `target: 'content'` so it never collides with the
+ * content→SW (`'sw'`) or options→SW (`'sw-options'`) channels. Sent via
+ * `chrome.tabs.sendMessage` to the active tab, not `runtime.sendMessage`.
+ */
+export const OPEN_OVERLAY = 'pr-pilot/open-overlay' as const;
+
+/**
  * Discriminators for the options→SW channel (GitHub Device Flow sign-in).
  * These carry `target: 'sw-options'` (NOT `'sw'`) so they never collide with the
  * content→SW traffic: the content script does device work through neither, and
@@ -108,6 +117,23 @@ export interface SubmitReviewRequest {
 export interface GetPendingDeviceCodeRequest {
   type: typeof GET_PENDING_DEVICE_CODE;
   target: 'sw';
+}
+
+/**
+ * Popup→content: force-open the overlay on the tab this message is delivered to.
+ * No payload beyond the discriminator + target; the content script re-derives the
+ * PR coordinates from its own page.
+ */
+export interface OpenOverlayRequest {
+  type: typeof OPEN_OVERLAY;
+  target: 'content';
+}
+
+/** Narrowing guard for a popup→content open-overlay request. */
+export function isOpenOverlayRequest(value: unknown): value is OpenOverlayRequest {
+  if (typeof value !== 'object' || value === null) return false;
+  const v = value as Record<string, unknown>;
+  return v['target'] === 'content' && v['type'] === OPEN_OVERLAY;
 }
 
 /** The union of every content→SW request. */

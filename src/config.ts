@@ -148,6 +148,42 @@ export async function saveAppSlugOverride(
 }
 
 /**
+ * Storage key for the "auto-open" preference — whether the overlay mounts itself
+ * automatically when the content script detects a GitHub pull request. Default
+ * on. When off, the overlay stays dormant until the user opens it from the popup
+ * ("Open on this pull request"), which force-mounts it regardless of this pref.
+ */
+export const AUTO_OPEN_ENABLED_STORAGE_KEY = 'ui.autoOpenEnabled' as const;
+
+/**
+ * Resolve whether the overlay auto-opens on a detected PR. Defaults to `true`
+ * when the preference is unset or storage is unreadable (the feature ships on).
+ * @param storage Storage area to read from. Injectable for tests.
+ */
+export async function loadAutoOpenEnabled(storage: ClientIdStorage): Promise<boolean> {
+  try {
+    const record = await storage.get(AUTO_OPEN_ENABLED_STORAGE_KEY);
+    const value = record[AUTO_OPEN_ENABLED_STORAGE_KEY];
+    if (typeof value === 'boolean') return value;
+  } catch {
+    // Storage unavailable — fall through to the default (on).
+  }
+  return true;
+}
+
+/**
+ * Persist the auto-open preference.
+ * @param enabled Whether the overlay auto-opens on a detected PR.
+ * @param storage Storage area to write to. Injectable for tests.
+ */
+export async function saveAutoOpenEnabled(
+  enabled: boolean,
+  storage: { set(items: Record<string, unknown>): Promise<void> },
+): Promise<void> {
+  await storage.set({ [AUTO_OPEN_ENABLED_STORAGE_KEY]: enabled });
+}
+
+/**
  * Storage key for the on-page "spotlight" preference — whether walking a chunk
  * grays out everything except its lines on the GitHub diff. Default on.
  */
