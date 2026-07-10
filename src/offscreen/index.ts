@@ -60,7 +60,7 @@ export {
 // Also import for local use in the listener below (a re-export does not bind
 // the name in this module's scope).
 import { isAnalyzePrRequest } from './contract.js';
-import type { AnalyzePrRequest, AnalyzePrResponse } from './contract.js';
+import type { AnalyzePrResponse } from './contract.js';
 
 // ---------------------------------------------------------------------------
 // Bundled grammar manifest (web_accessible_resources)

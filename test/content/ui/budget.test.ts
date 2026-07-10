@@ -16,7 +16,6 @@ import {
 } from '../../../src/content/ui/budget.js';
 import type { Budget } from '../../../src/content/ui/budget.js';
 import type { ClassifiedChunk } from '../../../src/content/ui/model.js';
-import type { Chunk } from '../../../src/manifest-model/schema.js';
 import { chunk, manifest, makeContainer, findByAttr, findOneByAttr } from './_render.js';
 import type { FakeElement } from '../_dom.js';
 
