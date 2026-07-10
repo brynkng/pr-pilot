@@ -23,7 +23,7 @@
 
 import browser from 'webextension-polyfill';
 import { GithubUserTokenProvider } from './github/auth.js';
-import { GithubClient, isAppNotInstalledError } from './github/client.js';
+import { GithubClient, isAppNotInstalledError, isNotFoundError } from './github/client.js';
 import { fetchRawPrData, type RawPrData } from './github/pulls.js';
 import {
   submitVerdictReview,
@@ -437,15 +437,20 @@ export async function handleRequest(
           return { ok: true, manifest };
         } catch (err) {
           // Install-gating (U3.1): a user-to-server token that reaches a repo the
-          // GitHub App is not installed on gets a 403 "not accessible by
-          // integration". Surface an actionable state (+ install link when a slug
-          // is configured) instead of a generic error. The scrubbed message and
-          // the install URL carry no secret.
-          if (isAppNotInstalledError(err)) {
+          // GitHub App does not cover fails in one of two ways — a 403 "not
+          // accessible by integration", OR (the common case on the initial PR
+          // fetch) a 404 Not Found, since GitHub hides the existence of repos an
+          // App installation can't see. Both mean the same thing to the user, so
+          // surface the actionable install state (+ install link when a slug is
+          // configured) instead of a bare error. The scrubbed message + install
+          // URL carry no secret.
+          if (isAppNotInstalledError(err) || isNotFoundError(err)) {
             const response: GetManifestResponse = {
               ok: false,
               error:
-                "The PR Narrative Reader GitHub App isn't installed on this repository. Ask an org admin to install it.",
+                "The PR Narrative Reader GitHub App isn't installed on this repository, or its " +
+                'installation doesn’t include it. Install or configure it (an org admin may need to), ' +
+                'then reload — or paste a fine-grained token in the extension popup instead.',
               appNotInstalled: true,
             };
             const installUrl = await buildInstallUrl();
