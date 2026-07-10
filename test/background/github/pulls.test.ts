@@ -4,7 +4,8 @@
  *  - a file with an omitted `patch` is tolerated (previousPath likewise);
  *  - unknown status degrades without crashing;
  *  - `.gitattributes` at head ref returns text, and 404 → undefined;
- *  - fetchRawPrData assembles the RawPrData seam (pr/files/commits/gitattributes).
+ *  - fetchRawPrData assembles the RawPrData seam (pr/files/commits/gitattributes);
+ *  - (Mode 2, U3) fetchIntent: matching listing, direct-fetch fallback, 404 → undefined.
  */
 import { describe, expect, it, vi } from 'vitest';
 import { GithubClient } from '../../../src/background/github/client.js';
@@ -15,12 +16,16 @@ import {
   fetchFileContent,
   fetchFiles,
   fetchGitattributes,
+  fetchIntent,
   fetchRawPrData,
   fetchUnifiedDiff,
   parseNextLink,
   type RawPrData,
 } from '../../../src/background/github/pulls.js';
 import { jsonResponse, textResponse } from './helpers.js';
+
+/** A 404 JSON response, as GitHub returns for a missing contents-API path. */
+const notFound = (): Response => new Response('{"message":"Not Found"}', { status: 404 });
 
 const tokens: TokenProvider = { getToken: async () => 'ghp_test' };
 const clientWith = (fetchImpl: typeof fetch): GithubClient =>
@@ -187,8 +192,12 @@ describe('fetchRawPrData (the U4 seam)', () => {
         expect(u).toContain('ref=headsha123'); // pinned to the resolved head sha
         return Promise.resolve(textResponse('export const x = 1;'));
       }
+      if (u.includes('/contents/docs/intent')) {
+        // No intent file shipped in this fixture — a v1-only PR.
+        return Promise.resolve(notFound());
+      }
       if (u.endsWith('/pulls/7') || u.endsWith('/pulls/7?')) {
-        return Promise.resolve(jsonResponse({ number: 7, head: { sha: 'headsha123' } }));
+        return Promise.resolve(jsonResponse({ number: 7, head: { sha: 'headsha123', ref: 'my-branch' } }));
       }
       throw new Error(`unexpected url ${u}`);
     });
@@ -207,7 +216,7 @@ describe('fetchRawPrData (the U4 seam)', () => {
     const fetchImpl = vi.fn<typeof fetch>().mockImplementation((url) => {
       const u = String(url);
       if (u.endsWith('/pulls/7') || u.endsWith('/pulls/7?')) {
-        return Promise.resolve(jsonResponse({ number: 7, head: { sha: 'headsha123' } }));
+        return Promise.resolve(jsonResponse({ number: 7, head: { sha: 'headsha123', ref: 'my-branch' } }));
       }
       if (u.includes('/pulls/7/files')) {
         return Promise.resolve(
@@ -221,31 +230,120 @@ describe('fetchRawPrData (the U4 seam)', () => {
         expect(u).toContain('ref=headsha123'); // pinned to the resolved head sha
         return Promise.resolve(textResponse('* text=auto'));
       }
+      if (u.includes('/contents/docs/intent')) {
+        // No intent file shipped in this fixture — a v1-only PR.
+        return Promise.resolve(notFound());
+      }
+      // Best-effort full-content fetch (attachFileContents); absent here is fine.
+      if (u.includes('/contents/src/x.ts')) return Promise.resolve(notFound());
       throw new Error(`unexpected url ${u}`);
     });
 
     const data: RawPrData = await fetchRawPrData(clientWith(fetchImpl), 'o', 'r', 7);
 
     expect(data.pr).toEqual({ owner: 'o', repo: 'r', number: 7, headSha: 'headsha123' });
-    expect(data.files).toEqual([
+    expect(data.files).toMatchObject([
       { path: 'src/x.ts', status: 'modified', patch: '@@', additions: 2, deletions: 1 },
     ]);
     expect(data.commits).toEqual([{ sha: 'c1', message: 'do a thing' }]);
     expect(data.gitattributes).toBe('* text=auto');
+    expect('intent' in data).toBe(false);
   });
 
-  it('omits gitattributes when the repo has none (404)', async () => {
+  it('omits gitattributes and intent when neither is shipped (404)', async () => {
     const fetchImpl = vi.fn<typeof fetch>().mockImplementation((url) => {
       const u = String(url);
-      if (u.includes('/contents/.gitattributes')) {
-        return Promise.resolve(new Response('{}', { status: 404 }));
-      }
+      if (u.includes('/contents/.gitattributes')) return Promise.resolve(notFound());
+      if (u.includes('/contents/docs/intent')) return Promise.resolve(notFound());
       if (u.includes('/files')) return Promise.resolve(jsonResponse([]));
       if (u.includes('/commits')) return Promise.resolve(jsonResponse([]));
-      return Promise.resolve(jsonResponse({ number: 7, head: { sha: 'h' } }));
+      return Promise.resolve(jsonResponse({ number: 7, head: { sha: 'h', ref: 'my-branch' } }));
     });
     const data = await fetchRawPrData(clientWith(fetchImpl), 'o', 'r', 7);
     expect('gitattributes' in data).toBe(false);
+    expect('intent' in data).toBe(false);
+  });
+
+  it('lands the intent file on RawPrData.intent when one is shipped', async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation((url) => {
+      const u = String(url);
+      if (u.includes('/contents/.gitattributes')) return Promise.resolve(notFound());
+      if (u.includes('/contents/docs/intent?')) {
+        // Directory listing includes the matching branch-slug file.
+        return Promise.resolve(jsonResponse([{ name: 'my-branch.json' }]));
+      }
+      if (u.includes('/contents/docs/intent/my-branch.json')) {
+        return Promise.resolve(textResponse('{"schemaVersion":1,"entries":[]}'));
+      }
+      if (u.includes('/files')) return Promise.resolve(jsonResponse([]));
+      if (u.includes('/commits')) return Promise.resolve(jsonResponse([]));
+      return Promise.resolve(jsonResponse({ number: 7, head: { sha: 'h', ref: 'my-branch' } }));
+    });
+    const data = await fetchRawPrData(clientWith(fetchImpl), 'o', 'r', 7);
+    expect(data.intent).toBe('{"schemaVersion":1,"entries":[]}');
+  });
+});
+
+describe('fetchIntent (Mode 2, U3)', () => {
+  it('fetches the raw intent file when the directory listing matches the branch slug', async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation((url) => {
+      const u = String(url);
+      if (u.includes('/contents/docs/intent?')) {
+        return Promise.resolve(
+          jsonResponse([{ name: 'other-branch.json' }, { name: 'feat-thing.json' }]),
+        );
+      }
+      if (u.includes('/contents/docs/intent/feat-thing.json')) {
+        return Promise.resolve(textResponse('{"raw":"contents"}'));
+      }
+      throw new Error(`unexpected url ${u}`);
+    });
+    const text = await fetchIntent(clientWith(fetchImpl), 'o', 'r', 'feat/thing');
+    expect(text).toBe('{"raw":"contents"}');
+  });
+
+  it('falls back to a direct fetch by slug when the listing 404s (no docs/intent/ dir)', async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation((url) => {
+      const u = String(url);
+      if (u.includes('/contents/docs/intent?')) return Promise.resolve(notFound());
+      if (u.includes('/contents/docs/intent/feat-thing.json')) {
+        return Promise.resolve(textResponse('{"direct":"fetch"}'));
+      }
+      throw new Error(`unexpected url ${u}`);
+    });
+    const text = await fetchIntent(clientWith(fetchImpl), 'o', 'r', 'feat/thing');
+    expect(text).toBe('{"direct":"fetch"}');
+  });
+
+  it('falls back to a direct fetch when the listing succeeds but omits the expected file', async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation((url) => {
+      const u = String(url);
+      if (u.includes('/contents/docs/intent?')) return Promise.resolve(jsonResponse([{ name: 'unrelated.json' }]));
+      if (u.includes('/contents/docs/intent/feat-thing.json')) {
+        return Promise.resolve(textResponse('{"fallback":"hit"}'));
+      }
+      throw new Error(`unexpected url ${u}`);
+    });
+    const text = await fetchIntent(clientWith(fetchImpl), 'o', 'r', 'feat/thing');
+    expect(text).toBe('{"fallback":"hit"}');
+  });
+
+  it('returns undefined when no intent file exists anywhere (both 404)', async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(() => Promise.resolve(notFound()));
+    const text = await fetchIntent(clientWith(fetchImpl), 'o', 'r', 'feat/thing');
+    expect(text).toBeUndefined();
+  });
+
+  it('derives the filename from the branch slug (slashes/case collapsed)', async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation((url) => {
+      const u = String(url);
+      if (u.includes('/contents/docs/intent/feat-narrative-mode2-intent.json')) {
+        return Promise.resolve(textResponse('{"ok":true}'));
+      }
+      return Promise.resolve(notFound());
+    });
+    const text = await fetchIntent(clientWith(fetchImpl), 'o', 'r', 'Feat/Narrative-Mode2-Intent');
+    expect(text).toBe('{"ok":true}');
   });
 });
 
@@ -301,6 +399,7 @@ describe('fetchRawPrData with includeHistory', () => {
       if (u.includes('/contents/.gitattributes')) {
         return Promise.resolve(new Response('{}', { status: 404 }));
       }
+      if (u.includes('/contents/docs/intent')) return Promise.resolve(notFound());
       if (u.includes('/contents/')) return Promise.resolve(textResponse('export const x = 1;'));
       if (u.includes('/commits?path=')) {
         return Promise.resolve(
@@ -320,8 +419,10 @@ describe('fetchRawPrData with includeHistory', () => {
           ]),
         );
       }
-      // GET /pulls/7 — carries the head sha and the PR author.
-      return Promise.resolve(jsonResponse({ number: 7, head: { sha: 'h' }, user: { login: 'carol' } }));
+      // GET /pulls/7 — carries the head sha, head ref, and the PR author.
+      return Promise.resolve(
+        jsonResponse({ number: 7, head: { sha: 'h', ref: 'my-branch' }, user: { login: 'carol' } }),
+      );
     });
 
     const data = await fetchRawPrData(clientWith(fetchImpl), 'o', 'r', 7, {
@@ -342,10 +443,11 @@ describe('fetchRawPrData with includeHistory', () => {
       const u = String(url);
       if (u.includes('/commits?path=')) throw new Error('should not fetch file history when off');
       if (u.includes('/contents/.gitattributes')) return Promise.resolve(new Response('{}', { status: 404 }));
+      if (u.includes('/contents/docs/intent')) return Promise.resolve(notFound());
       if (u.includes('/contents/')) return Promise.resolve(textResponse('x'));
       if (u.includes('/files')) return Promise.resolve(jsonResponse([]));
       if (u.includes('/commits')) return Promise.resolve(jsonResponse([]));
-      return Promise.resolve(jsonResponse({ number: 7, head: { sha: 'h' } }));
+      return Promise.resolve(jsonResponse({ number: 7, head: { sha: 'h', ref: 'my-branch' } }));
     });
     const data = await fetchRawPrData(clientWith(fetchImpl), 'o', 'r', 7);
     expect('history' in data).toBe(false);

@@ -20,6 +20,7 @@
 
 import type {
   Chunk,
+  DecisionNode,
   Provenance,
 } from '../../manifest-model/schema.js';
 import type { OrderMode, WhyModel } from './model.js';
@@ -172,6 +173,90 @@ export function renderWhyPanel(doc: MinimalDocument, why: WhyModel): El {
 }
 
 /**
+ * True when a decision node carries any semantic content worth rendering
+ * (U5). A node with only `provenance` (v1's structural placeholder shape, or
+ * simply absent) renders nothing — no empty scaffolding.
+ */
+function hasDecisionContent(decision: DecisionNode | undefined): decision is DecisionNode {
+  if (!decision) return false;
+  return (
+    decision.chosen !== undefined ||
+    decision.rationale !== undefined ||
+    decision.reversibility !== undefined ||
+    decision.blastRadius !== undefined ||
+    (decision.alternativesRejected !== undefined && decision.alternativesRejected.length > 0)
+  );
+}
+
+/** One "Label: value" row. `label` is a fixed string; `text` is PR-derived (textContent). */
+function labeledRow(doc: MinimalDocument, label: string, text: string, part: string): El {
+  const row = makeEl(doc, 'p', { className: 'prnr-decision-row', attrs: { part } });
+  append(
+    row,
+    makeEl(doc, 'span', { text: `${label}: `, className: 'prnr-decision-label' }),
+    makeEl(doc, 'span', { text, className: 'prnr-decision-value' }),
+  );
+  return row;
+}
+
+/**
+ * Render the decision section for a chunk (U5, R6/M7): the author's chosen
+ * approach, rejected alternatives, rationale, reversibility, and blast
+ * radius, fronted by a provenance badge. Every PR/author-derived string is
+ * set via `textContent`/safe DOM APIs only (attacker-controlled input renders
+ * inert, matching the U6 escaping discipline). Renders nothing (returns
+ * `undefined`) for a structural-only chunk — no empty scaffolding, v1
+ * behavior unchanged. Provenance-agnostic: renders identically for
+ * `authored` and (later) `inferred-retroactive` decisions.
+ */
+export function decisionSection(doc: MinimalDocument, decision: DecisionNode | undefined): El | undefined {
+  if (!hasDecisionContent(decision)) return undefined;
+
+  const section = makeEl(doc, 'section', { className: 'prnr-decision', attrs: { part: 'decision' } });
+
+  const header = makeEl(doc, 'header', { className: 'prnr-decision-header' });
+  append(
+    header,
+    makeEl(doc, 'h3', { text: 'Decision', className: 'prnr-decision-heading' }),
+    provenanceBadge(doc, decision.provenance),
+  );
+  append(section, header);
+
+  if (decision.chosen !== undefined) {
+    append(section, labeledRow(doc, 'Chosen', decision.chosen, 'decision-chosen'));
+  }
+  if (decision.rationale !== undefined) {
+    append(section, labeledRow(doc, 'Rationale', decision.rationale, 'decision-rationale'));
+  }
+  if (decision.reversibility !== undefined) {
+    append(section, labeledRow(doc, 'Reversibility', decision.reversibility, 'decision-reversibility'));
+  }
+  if (decision.blastRadius !== undefined) {
+    append(section, labeledRow(doc, 'Blast radius', decision.blastRadius, 'decision-blast-radius'));
+  }
+  if (decision.alternativesRejected !== undefined && decision.alternativesRejected.length > 0) {
+    const list = makeEl(doc, 'ul', {
+      className: 'prnr-decision-alternatives',
+      attrs: { part: 'decision-alternatives' },
+    });
+    for (const alt of decision.alternativesRejected) {
+      const item = makeEl(doc, 'li', { className: 'prnr-decision-alternative' });
+      append(item, makeEl(doc, 'span', { text: alt.description, className: 'prnr-decision-alt-desc' }));
+      if (alt.reason !== undefined) {
+        append(
+          item,
+          makeEl(doc, 'span', { text: ` — ${alt.reason}`, className: 'prnr-decision-alt-reason' }),
+        );
+      }
+      append(list, item);
+    }
+    append(section, list);
+  }
+
+  return section;
+}
+
+/**
  * Render a single main-flow chunk card (R10, R11). The card is the STABLE hook
  * U7 attaches verdict controls to: it carries {@link CHUNK_ID_ATTR} and, when
  * active, {@link CURRENT_CHUNK_ATTR}. All PR-derived text (title, path,
@@ -224,6 +309,10 @@ export function renderChunkCard(
   if (chunk.summary !== undefined && chunk.summary.length > 0) {
     append(card, makeEl(doc, 'p', { text: chunk.summary, className: 'prnr-chunk-summary' }));
   }
+
+  // Decision section (U5, R6/M7) — omitted cleanly for structural-only chunks.
+  const decision = decisionSection(doc, chunk.decision);
+  if (decision !== undefined) append(card, decision);
 
   // Inline code (R11): the chunk's actual source, syntax-highlighted, so the
   // reviewer sees the change itself — not just metadata. `renderHighlightedCode`

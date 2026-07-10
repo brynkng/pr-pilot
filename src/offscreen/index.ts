@@ -27,6 +27,8 @@ import {
 } from '../manifest-model/schema.js';
 import { segment } from '../analysis/segment.js';
 import { classifyFiles, parseGitAttributes } from '../analysis/noise.js';
+import { enrichWithIntent } from '../analysis/enrich.js';
+import { parseIntentFile } from '../manifest-model/intent-validate.js';
 // U5's real ranker. U4 keeps `defaultRank` as the identity fallback and default
 // param (message contract intact); wiring `rank` at the auto-registration call
 // below is U2's single swap-in point that puts U5 into the production pipeline.
@@ -157,15 +159,43 @@ export async function runAnalysis(
     ...(input.history ? { history: input.history } : {}),
   });
 
+  // 3.5 (Mode 2, U2/U3). Merge authored intent onto matched chunks, upgrading
+  // provenance to `authored` for the fields it touches. Runs AFTER ranking so
+  // already-finalized structural facts (score, signals, noise) are protected
+  // by enrichWithIntent's structural-fact guard. A missing intent file is the
+  // common case (v1-only PR); a malformed one is ignored — either way the
+  // structural manifest is unaffected (KTD-M4).
+  const enrichedChunks =
+    input.intent !== undefined ? enrichIntentInto(ranked.chunks, input.intent) : ranked.chunks;
+
   // 4. Assemble the manifest. Empty verdicts on a freshly-built manifest.
-  const sequence: NarrativeSequence = ranked.sequence ?? identitySequence(ranked.chunks, commitOrder);
+  const sequence: NarrativeSequence = ranked.sequence ?? identitySequence(enrichedChunks, commitOrder);
   return {
     schemaVersion: MANIFEST_SCHEMA_VERSION,
     pr: input.pr,
-    chunks: ranked.chunks,
+    chunks: enrichedChunks,
     sequence,
     verdicts: [],
   };
+}
+
+/**
+ * Parse + validate the raw committed intent file and merge it onto `chunks`
+ * (U2). A parse/validation failure is logged and the chunks are returned
+ * UNCHANGED — a malformed intent file must never degrade the structural
+ * manifest (KTD-M4). Intent files carry no secrets, so nothing here requires
+ * scrubbing; the log is for author/reviewer observability only.
+ */
+function enrichIntentInto(chunks: Chunk[], rawIntent: string): Chunk[] {
+  const result = parseIntentFile(rawIntent);
+  if (!result.valid) {
+    console.warn(
+      `pr-narrative-reader: ignoring malformed docs/intent file (${result.issues.length} issue(s)): ` +
+        result.issues.map((i) => `${i.path || '<root>'}: ${i.message}`).join('; '),
+    );
+    return chunks;
+  }
+  return enrichWithIntent(chunks, result.intent);
 }
 
 /** Resolve the set of language ids the loader can provide (for noise AST checks). */

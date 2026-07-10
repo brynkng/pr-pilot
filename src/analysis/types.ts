@@ -121,6 +121,12 @@ export interface AnalysisInput {
    * Absent otherwise; U5's history-tier signals then simply do not fire.
    */
   history?: FileHistory[];
+  /**
+   * Raw contents of the committed `docs/intent/<branch-slug>.json` (Mode 2,
+   * U3), if fetched. Parsed + validated in the offscreen pipeline before
+   * merge (`runAnalysis`); a malformed or absent file is ignored (KTD-M4).
+   */
+  intent?: string;
 }
 
 /**
