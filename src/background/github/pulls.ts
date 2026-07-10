@@ -48,6 +48,13 @@ export interface RawPrFile {
   additions: number;
   /** Lines removed. */
   deletions: number;
+  /**
+   * Full post-change file text at the PR head SHA, when it could be fetched.
+   * Present only for non-removed, segmentable-language files under the size cap;
+   * lets U4 segment real declarations instead of diff fragments. Omitted (and
+   * U4 degrades to a whole-file chunk) otherwise.
+   */
+  content?: string;
 }
 
 /** One commit in the PR, normalized from the GitHub "list commits" payload. */
@@ -95,6 +102,21 @@ interface GithubPullEntry {
 }
 
 const PER_PAGE = 100;
+
+/**
+ * Extensions U4 can segment structurally (mirrors `detectLanguage` in
+ * `analysis/segment.ts`). Kept as a local allowlist so U3 does NOT import the
+ * analysis module (which pulls the ast-grep wasm glue into the SW bundle); the
+ * two lists must stay in sync. Files outside this set skip the content fetch —
+ * segmentation would ignore their content anyway.
+ */
+const SEGMENTABLE_EXT = /\.(d\.ts|tsx?|mts|cts|jsx?|mjs|cjs|jsonc?)$/i;
+
+/** Skip fetching content for files larger than this (keep analysis bounded). */
+const MAX_CONTENT_BYTES = 512 * 1024;
+
+/** Cap on how many files we fetch full content for (pathological-PR backstop). */
+const MAX_CONTENT_FETCHES = 400;
 
 /** Coerce an unknown status string into our closed `FileStatus` union. */
 function toFileStatus(status: string): FileStatus {
@@ -227,6 +249,60 @@ export async function fetchGitattributes(
   }
 }
 
+/** Percent-encode a repo-relative path for the contents API, preserving `/`. */
+function encodeContentsPath(path: string): string {
+  return path.split('/').map(encodeURIComponent).join('/');
+}
+
+/**
+ * Fetch a file's full raw text at `ref` via the contents API
+ * (`Accept: application/vnd.github.raw`). Best-effort: returns `undefined` on
+ * ANY failure (404, 403, symlink/submodule, >1MB raw cap, decode error) or when
+ * the body exceeds {@link MAX_CONTENT_BYTES} — content is an enrichment, never a
+ * reason to fail the whole analysis. Requires the token's `Contents: Read` scope.
+ */
+export async function fetchFileContent(
+  client: GithubClient,
+  owner: string,
+  repo: string,
+  ref: string,
+  path: string,
+): Promise<string | undefined> {
+  try {
+    const text = await client.requestText(
+      `/repos/${owner}/${repo}/contents/${encodeContentsPath(path)}?ref=${encodeURIComponent(ref)}`,
+      { accept: 'application/vnd.github.raw' },
+    );
+    return text.length > MAX_CONTENT_BYTES ? undefined : text;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Fetch full content for every segmentable, non-removed file (bounded by
+ * {@link MAX_CONTENT_FETCHES}) and attach it in place. Concurrency is bounded by
+ * the client's own request pool. Files that fail or are skipped simply keep
+ * `content` undefined, and U4 degrades them to a whole-file chunk.
+ */
+async function attachFileContents(
+  client: GithubClient,
+  owner: string,
+  repo: string,
+  ref: string,
+  files: RawPrFile[],
+): Promise<void> {
+  const targets = files
+    .filter((f) => f.status !== 'removed' && f.patch !== undefined && SEGMENTABLE_EXT.test(f.path))
+    .slice(0, MAX_CONTENT_FETCHES);
+  await Promise.all(
+    targets.map(async (file) => {
+      const content = await fetchFileContent(client, owner, repo, ref, file.path);
+      if (content !== undefined) file.content = content;
+    }),
+  );
+}
+
 /**
  * Fetch and assemble the full {@link RawPrData} for a PR: resolves the HEAD sha,
  * then fetches files, commits, and `.gitattributes` (at that head ref) — the
@@ -234,6 +310,8 @@ export async function fetchGitattributes(
  *
  * Files and commits are fetched concurrently (the client bounds the pool);
  * `.gitattributes` is fetched at the pinned head ref so it matches the diff.
+ * Full file contents are then fetched (at the same head ref) so U4 segments real
+ * declarations rather than diff fragments.
  */
 export async function fetchRawPrData(
   client: GithubClient,
@@ -247,6 +325,9 @@ export async function fetchRawPrData(
     fetchCommits(client, owner, repo, number),
     fetchGitattributes(client, owner, repo, pr.headSha),
   ]);
+
+  // Enrich files with full content at the head ref (best-effort, in place).
+  await attachFileContents(client, owner, repo, pr.headSha, files);
 
   const data: RawPrData = { pr, files, commits };
   if (gitattributes !== undefined) data.gitattributes = gitattributes;

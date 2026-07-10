@@ -51,6 +51,15 @@ export interface AnalysisFile {
   additions: number;
   /** Lines removed, per GitHub. */
   deletions: number;
+  /**
+   * Full post-change file text at the PR head SHA, when U3 could fetch it.
+   * Segmentation parses THIS (not the diff fragment) so chunks are real
+   * declarations (whole functions/classes) rather than orphaned statements,
+   * then keeps only the declarations the diff actually touched. Omitted for
+   * removed files, binaries, unsupported languages, oversized files, or a
+   * failed fetch — segmentation degrades to a whole-file chunk when absent.
+   */
+  content?: string;
 }
 
 /** A single commit in the PR (subset used for commit-order sequencing). */
@@ -80,7 +89,7 @@ export interface AnalysisInput {
  */
 export type RankFn = (
   chunks: Chunk[],
-  ctx: { commitOrder: string[] },
+  ctx: { commitOrder: string[]; commitMessages?: string[] },
 ) => { chunks: Chunk[]; sequence: NarrativeSequence };
 
 /**

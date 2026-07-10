@@ -15,10 +15,14 @@
  *     - change size               (additions + deletions on the chunk/path)
  *     - path-pattern classification flags for auth / migration /
  *       public-API-surface / generated paths
+ *     - test↔source pairing        (the file's test/implementation counterpart
+ *                                  was changed in the same PR — a verified change)
  *
  *   HEURISTIC (`kind:'heuristic'`, clearly labeled inferences):
  *     - within-PR identifier reference counting — how many OTHER chunks in this
  *       PR reference a symbol changed in this chunk. Purely intra-PR; no network.
+ *     - commit intent — how often a symbol changed in this chunk is named in the
+ *       PR's commit messages (the author called the change out). No network.
  *     - (extension point, DEFAULT OFF) a coarse, heavily-cached GitHub
  *       code-search count. NOT called in v1: the API is 10 req/min,
  *       default-branch-only, and imprecise (KTD3). Left as a typed seam.
@@ -42,11 +46,13 @@ import type {
 /**
  * The shared seam U4's offscreen pipeline injects. `rank` implements it exactly.
  * `ctx.commitOrder` is the order the PR's commits landed (chunk ids); it is
- * passed straight through to `sequence.commitOrder` (R5).
+ * passed straight through to `sequence.commitOrder` (R5). `ctx.commitMessages`
+ * (optional) are the PR's commit messages, used by the commit-intent heuristic
+ * to boost chunks the author explicitly named.
  */
 export type RankFn = (
   chunks: Chunk[],
-  ctx: { commitOrder: string[] },
+  ctx: { commitOrder: string[]; commitMessages?: string[] },
 ) => { chunks: Chunk[]; sequence: NarrativeSequence };
 
 /**
@@ -108,8 +114,16 @@ const WEIGHTS = {
   publicApi: 8,
   /** `generated` is a strong *negative* precise signal (mechanical churn, R9). */
   generated: -12,
+  /**
+   * Precise: the changed file has its test/implementation counterpart changed in
+   * the SAME PR (a verified, well-formed change — worth reading as a unit).
+   */
+  testPairing: 4,
   /** Heuristic: per within-PR reference to a symbol changed in this chunk. */
   withinPrRef: 1.5,
+  /** Heuristic: per mention of a changed symbol in the PR's commit messages. */
+  commitIntent: 1,
+  commitIntentCap: 3,
   /** Heuristic: per (imprecise) out-of-PR code-search reference, capped low. */
   codeSearchRef: 0.25,
   codeSearchCap: 4,
@@ -123,7 +137,9 @@ const SIGNAL_ID = {
   migration: 'migration-path',
   publicApi: 'public-api-surface',
   generated: 'generated',
+  testPairing: 'test-pairing',
   withinPrRefs: 'within-pr-refs',
+  commitIntent: 'commit-intent',
   codeSearchRefs: 'code-search-refs',
 } as const;
 
@@ -180,6 +196,60 @@ function basename(path: string): string {
   return cut === -1 ? path : path.slice(cut + 1);
 }
 
+/** JS/TS test-file conventions: a `.test`/`.spec` suffix or a `__tests__` dir. */
+const TEST_FILE = /\.(test|spec)\.[cm]?[jt]sx?$|(^|\/)__tests?__\//i;
+
+/** True when `path` looks like a test file (see {@link TEST_FILE}). */
+function isTestPath(path: string): boolean {
+  return TEST_FILE.test(path);
+}
+
+/**
+ * Pairing key for test↔source matching: the basename with any `.test`/`.spec`
+ * marker and extension stripped, lower-cased. `src/foo.ts`, `src/foo.test.ts`,
+ * and `__tests__/foo.ts` all key to `foo`, so a source file and its test are
+ * recognized as counterparts even across directories.
+ */
+function pairingKey(path: string): string {
+  return basename(path)
+    .replace(/\.(test|spec)\.[cm]?[jt]sx?$/i, '')
+    .replace(/\.[^.]+$/, '')
+    .toLowerCase();
+}
+
+/**
+ * A test↔source pairing index over the PR's changed paths. For each pairing key
+ * it records the test-side and source-side paths, so a chunk can tell whether
+ * its file was changed together with its counterpart in the same PR.
+ */
+interface PairIndex {
+  /** Given a path, the counterpart path changed in this PR, or `undefined`. */
+  counterpart(path: string): string | undefined;
+}
+
+/** Build a {@link PairIndex} from the full set of changed chunk paths. */
+function buildPairIndex(paths: Iterable<string>): PairIndex {
+  const byKey = new Map<string, { tests: Set<string>; sources: Set<string> }>();
+  for (const path of paths) {
+    const key = pairingKey(path);
+    let entry = byKey.get(key);
+    if (!entry) {
+      entry = { tests: new Set(), sources: new Set() };
+      byKey.set(key, entry);
+    }
+    (isTestPath(path) ? entry.tests : entry.sources).add(path);
+  }
+  return {
+    counterpart(path) {
+      const entry = byKey.get(pairingKey(path));
+      if (!entry) return undefined;
+      const others = isTestPath(path) ? entry.sources : entry.tests;
+      for (const other of others) if (other !== path) return other;
+      return undefined;
+    },
+  };
+}
+
 /**
  * Effective file status: prefer the U4-attached `status`; otherwise infer a
  * `renamed` fact from `previousPath` (carried from GitHub `previous_filename`),
@@ -226,7 +296,15 @@ function changedSymbols(chunk: Chunk, stats: ChunkChangeStats): string[] {
  * plus any U4-attached changed symbols — never a network call.
  */
 function referenceHaystack(chunk: Chunk, stats: ChunkChangeStats): string {
-  const parts = [chunk.title, chunk.summary ?? '', chunk.path, chunk.previousPath ?? ''];
+  const parts = [
+    chunk.title,
+    chunk.summary ?? '',
+    chunk.path,
+    chunk.previousPath ?? '',
+    // The chunk's own source is where references to OTHER chunks' symbols
+    // actually appear — without it the heuristic only ever matched filenames.
+    chunk.code ?? '',
+  ];
   if (stats.changedSymbols) parts.push(stats.changedSymbols.join(' '));
   return parts.join('\n').toLowerCase();
 }
@@ -336,6 +414,58 @@ function computePreciseSignals(chunk: Chunk, stats: ChunkChangeStats): RankingSi
   }
 
   return signals;
+}
+
+/**
+ * Compute the test↔source pairing PRECISE signal: fires when the chunk's file
+ * was changed in the same PR as its test/implementation counterpart. A path
+ * fact (matches or not), so it is precise. Returns `undefined` when unpaired.
+ */
+function computeTestPairingSignal(chunk: Chunk, pairs: PairIndex): RankingSignal | undefined {
+  const counterpart = pairs.counterpart(chunk.path);
+  if (counterpart === undefined) return undefined;
+  const reason = isTestPath(chunk.path)
+    ? `Changed alongside the code it tests (${basename(counterpart)}).`
+    : `Changed alongside its test ${basename(counterpart)} — a verified change.`;
+  return {
+    id: SIGNAL_ID.testPairing,
+    kind: 'precise',
+    reason,
+    weight: WEIGHTS.testPairing,
+    provenance: 'structural',
+  };
+}
+
+/**
+ * Compute the commit-intent HEURISTIC: how often a symbol this chunk changes is
+ * named in the PR's commit messages. A mention signals the author called this
+ * change out explicitly. Clearly labeled heuristic (a prose name match, not a
+ * definition), capped low. Returns `undefined` when nothing matches.
+ */
+function computeCommitIntentSignal(
+  chunk: Chunk,
+  stats: ChunkChangeStats,
+  commitText: string | undefined,
+): RankingSignal | undefined {
+  if (!commitText) return undefined;
+  const symbols = changedSymbols(chunk, stats);
+  if (symbols.length === 0) return undefined;
+
+  let mentions = 0;
+  for (const symbol of symbols) mentions += countOccurrences(commitText, symbol);
+  if (mentions === 0) return undefined;
+
+  const weight = Math.min(WEIGHTS.commitIntentCap, round(mentions * WEIGHTS.commitIntent));
+  return {
+    id: SIGNAL_ID.commitIntent,
+    kind: 'heuristic',
+    reason: `Named in the PR's commit messages (${plural(
+      mentions,
+      'mention',
+    )}; heuristic name match, not a definition).`,
+    weight,
+    provenance: 'structural',
+  };
 }
 
 /**
@@ -471,7 +601,7 @@ export const rank: RankFn = (chunks, ctx) => {
  */
 export function rankWith(
   chunks: Chunk[],
-  ctx: { commitOrder: string[] },
+  ctx: { commitOrder: string[]; commitMessages?: string[] },
   options: RankOptions,
 ): { chunks: Chunk[]; sequence: NarrativeSequence } {
   const codeSearch = options.codeSearch;
@@ -487,6 +617,13 @@ export function rankWith(
     if (!commitIndex.has(id)) commitIndex.set(id, i);
   });
 
+  // Test↔source pairing index (over all changed paths) + commit-message text,
+  // both computed once for the whole PR.
+  const pairs = buildPairIndex(prepared.map((p) => p.chunk.path));
+  const commitText = ctx.commitMessages?.length
+    ? ctx.commitMessages.join('\n').toLowerCase()
+    : undefined;
+
   const rankedChunks: Chunk[] = [];
   const orderingInput: Array<{ chunk: Chunk; score: number; refWeight: number }> = [];
 
@@ -496,8 +633,14 @@ export function rankWith(
 
     const signals: RankingSignal[] = computePreciseSignals(chunk, stats);
 
+    const pairing = computeTestPairingSignal(chunk, pairs);
+    if (pairing) signals.push(pairing);
+
     const withinPr = computeWithinPrRefSignal(chunk, stats, others);
     if (withinPr) signals.push(withinPr);
+
+    const commitIntent = computeCommitIntentSignal(chunk, stats, commitText);
+    if (commitIntent) signals.push(commitIntent);
 
     const codeSearchSignal = computeCodeSearchSignal(chunk, stats, codeSearch);
     if (codeSearchSignal) signals.push(codeSearchSignal);

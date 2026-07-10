@@ -164,6 +164,50 @@ export interface Chunk {
   title: string;
   /** Optional longer summary. Plain text; rendered via textContent. */
   summary?: string;
+  /**
+   * Reconstructed post-change source for this chunk (R11), so the Reader can
+   * show real code inline instead of only metadata. Plain text, capped at
+   * segmentation time; ALWAYS rendered via `textContent` (attacker-controlled).
+   * Absent for binary/oversized files with no patch.
+   */
+  code?: string;
+  /**
+   * TRUE 1-based new-file line the chunk starts at (R11 page-driving), derived
+   * from the diff hunk headers. Lets the Reader scroll GitHub's diff to the
+   * exact line. Absent when unknown (no patch).
+   */
+  line?: number;
+  /**
+   * TRUE 1-based new-file line the chunk ends at (R11 spotlight). Lets the
+   * Reader dim everything on the page except this chunk's line range. Absent
+   * when unknown (no patch).
+   */
+  endLine?: number;
+  /**
+   * GitHub change status of the file this chunk belongs to (carried from U3), so
+   * the ranker can score added/removed/renamed differently without re-deriving
+   * it. Structural fact; absent only when unknown.
+   */
+  status?: 'added' | 'removed' | 'modified' | 'renamed' | 'copied' | 'changed' | 'unchanged';
+  /**
+   * Lines ADDED within this chunk's own span (counted from the diff, not the
+   * whole file), so two chunks of the same file can score differently by size.
+   * Absent when zero/unknown.
+   */
+  additions?: number;
+  /**
+   * Lines REMOVED within this chunk's own span (counted from the diff). Absent
+   * when zero/unknown.
+   */
+  deletions?: number;
+  /**
+   * Identifiers this chunk DECLARES (function/class/const/interface/type/enum
+   * names), extracted from the AST at segmentation time. Feeds the ranker's
+   * within-PR reference heuristic so it counts real symbol references between
+   * chunks instead of filename tokens. Plain identifier strings; used only for
+   * string matching in the ranker, never rendered as HTML.
+   */
+  changedSymbols?: string[];
   /** Ranking signals contributing to importance, each labeled precise/heuristic. */
   signals: RankingSignal[];
   /**

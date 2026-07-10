@@ -146,8 +146,10 @@ export async function runAnalysis(
   });
 
   // 3. Apply ranking via the injected seam (U5). It owns scores + sequence.
+  //    Commit messages feed the commit-intent heuristic.
   const commitOrder = deriveCommitOrder(annotated);
-  const ranked = rank(annotated, { commitOrder });
+  const commitMessages = input.commits.map((c) => c.message);
+  const ranked = rank(annotated, { commitOrder, commitMessages });
 
   // 4. Assemble the manifest. Empty verdicts on a freshly-built manifest.
   const sequence: NarrativeSequence = ranked.sequence ?? identitySequence(ranked.chunks, commitOrder);
