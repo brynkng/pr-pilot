@@ -411,6 +411,27 @@ const OVERLAY_CSS = `
 .prnr-budget-active { color: var(--prnr-accent); border-color: var(--prnr-accent); font-weight: 600; }
 .prnr-budget-value { font-weight: 600; font-variant-numeric: tabular-nums; }
 
+/* ---- Author mode (feat/author-mode-annotations U10) — visually distinct
+   from the reviewer experience (R15): amber accent, never the reviewer's
+   green Authored badge styling. ---------------------------------------- */
+.prnr-author-mode { font-size: 12px; margin-bottom: 8px; }
+.prnr-author-toggle { border-color: var(--prnr-amber); color: var(--prnr-amber); }
+.prnr-author-toggle-on { background: var(--prnr-amber-soft); font-weight: 700; }
+.prnr-author-mode-on {
+  padding: 8px 10px; border: 1px dashed var(--prnr-amber); border-radius: 6px;
+  background: var(--prnr-amber-soft);
+}
+.prnr-author-field { margin-top: 8px; }
+.prnr-author-label { display: block; font-size: 11px; font-weight: 600; color: var(--prnr-amber); margin-bottom: 3px; }
+.prnr-author-textarea {
+  font: inherit; font-size: 12px; width: 100%; box-sizing: border-box;
+  border: 1px solid var(--prnr-amber); border-radius: 6px; padding: 6px 8px;
+  background: var(--prnr-panel-bg); color: inherit; resize: vertical;
+}
+.prnr-author-chunk { margin-top: 10px; padding-top: 8px; border-top: 1px dashed var(--prnr-amber); }
+.prnr-author-checkbox-row { display: flex; align-items: center; gap: 6px; font-size: 12px; margin-bottom: 6px; }
+.prnr-author-export { margin-top: 10px; border-color: var(--prnr-amber); color: var(--prnr-amber); font-weight: 600; }
+
 /* ---- Verdicts ----------------------------------------------------------- */
 .prnr-verdicts { margin-top: 6px; }
 .prnr-verdicts-heading { font-size: 12px; font-weight: 600; margin-bottom: 6px; }

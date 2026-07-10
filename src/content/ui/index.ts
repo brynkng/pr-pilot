@@ -38,3 +38,16 @@ export {
   DEFAULT_MINUTES_PER_CHUNK,
 } from './budget.js';
 export type { Budget, BudgetPlan, BudgetedChunk, BudgetOptions } from './budget.js';
+export {
+  mountAuthorMode,
+  applyAuthorModeEdits,
+  buildIntentFileFromEdits,
+  reconcileIntentFiles,
+  AuthorModeController,
+  AUTHOR_MODE_PART,
+} from './author-mode.js';
+export type {
+  AuthorModeReaderHandle,
+  AuthorModeStorage,
+  MountAuthorModeOptions,
+} from './author-mode.js';
