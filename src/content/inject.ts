@@ -31,12 +31,19 @@ import {
 } from '../background/messages.js';
 import type { NarrativeManifest } from '../manifest-model/schema.js';
 import { reconcileReviewState, type ReconcileResult } from '../storage/state.js';
+import { createPageDriver } from './page-driver.js';
+import {
+  loadSpotlightEnabled,
+  SPOTLIGHT_ENABLED_STORAGE_KEY,
+  type ClientIdStorage,
+} from '../config.js';
 import {
   mountReader,
   mountVerdicts,
   mountBudget,
   makeVerdictMessenger,
   renderRecap,
+  ensureOverlayChrome,
   type ReaderHandle,
   type VerdictMessenger,
 } from './ui/index.js';
@@ -150,14 +157,15 @@ export function renderManifest(
   recap?: ReconcileResult,
 ): void {
   const doc = container.ownerDocument ?? document;
-  container.replaceChildren();
+  // Mount inside the visible, draggable/dockable panel (not the bare host).
+  const body = ensureOverlayChrome(container, doc);
 
   // Re-entry recap (U8/R13): a short "since your last look" summary above the
   // reader, shown only when prior verdicts existed. `renderRecap` returns
   // undefined on a first visit, so nothing is mounted then.
   if (recap) {
     const recapPanel = renderRecap(doc, recap);
-    if (recapPanel) container.appendChild(recapPanel);
+    if (recapPanel) body.appendChild(recapPanel);
   }
 
   // Sibling sub-containers so each panel's re-renders don't clobber the others.
@@ -167,16 +175,58 @@ export function renderManifest(
   readerHost.setAttribute('part', 'reader-host');
   const verdictHost = doc.createElement('div');
   verdictHost.setAttribute('part', 'verdict-host');
-  container.appendChild(budgetHost);
-  container.appendChild(readerHost);
-  container.appendChild(verdictHost);
+  body.appendChild(budgetHost);
+  body.appendChild(readerHost);
+  body.appendChild(verdictHost);
 
   // `mountReader` paints the Reader and returns the controller (a ReaderHandle:
   // exposes currentChunkId + the per-chunk hook the verdict panel reads).
   const reader = mountReader(readerHost, manifest);
   const verdicts = mountVerdicts(verdictHost, manifest, reader, messenger);
-  // Keep the verdict panel in sync as the reader navigates (keyboard + mouse).
-  attachVerdictSync(reader, () => verdicts.onReaderRender());
+
+  // Page driver (U11): as the reader navigates, scroll GitHub's diff to the
+  // current chunk's file and highlight it. A one-line hint appears when the diff
+  // view isn't open (nothing to point at). `chunkById` resolves the walk's
+  // current id to its chunk (for the file path the driver hashes).
+  const chunkById = new Map(manifest.chunks.map((c) => [c.id, c]));
+  const pageWin = (doc as { defaultView?: Window }).defaultView ?? (globalThis as { window?: Window }).window;
+  const driver = pageWin ? createPageDriver(pageWin) : undefined;
+  const hint = makePageHint(doc, body);
+  const syncPage = (): void => {
+    if (!driver) return;
+    const chunk = reader.currentChunkId ? chunkById.get(reader.currentChunkId) : undefined;
+    void driver
+      .reveal(chunk)
+      .then((status) => hint.setVisible(status === 'no-diff-view'))
+      .catch(() => {
+        /* a highlight failure must never break navigation */
+      });
+  };
+
+  // Spotlight is a user preference (popup toggle). Load it, then keep it live via
+  // storage change events so toggling the popup updates the page immediately.
+  if (driver) {
+    void loadSpotlightEnabled(browser.storage.local as unknown as ClientIdStorage)
+      .then((enabled) => {
+        driver.setSpotlightEnabled(enabled);
+        syncPage();
+      })
+      .catch(() => {
+        /* default (on) already applied */
+      });
+    browser.storage.onChanged.addListener((changes: Record<string, { newValue?: unknown }>) => {
+      const change = changes[SPOTLIGHT_ENABLED_STORAGE_KEY];
+      if (!change) return;
+      driver.setSpotlightEnabled(change.newValue !== false);
+      syncPage();
+    });
+  }
+
+  // Keep the verdict panel + page in sync as the reader navigates (kbd + mouse).
+  attachVerdictSync(reader, () => {
+    verdicts.onReaderRender();
+    syncPage();
+  });
 
   // Attention budget & safe stop (U9): the control drives the Reader, which does
   // the actual collapse of below-the-line chunks. Re-sync the verdict panel too,
@@ -185,18 +235,47 @@ export function renderManifest(
     onChange: (budget) => {
       reader.setBudget(budget);
       verdicts.onReaderRender();
+      syncPage();
     },
   });
+
+  // Point the page at the initially-selected chunk on mount.
+  syncPage();
+}
+
+/**
+ * A dismissable one-line hint shown inside the panel when the reviewer isn't on
+ * a diff view (so the page can't be driven). Static text — no PR content. Lives
+ * at the top of the panel body and is toggled by the page-driver sync.
+ */
+function makePageHint(
+  doc: Document,
+  body: HTMLElement,
+): { setVisible(visible: boolean): void } {
+  const el = doc.createElement('p');
+  el.setAttribute('part', 'page-hint');
+  el.setAttribute('class', 'prnr-page-hint');
+  el.textContent = 'Open the “Files changed” tab to follow each chunk on the page.';
+  el.setAttribute('hidden', '');
+  // Insert as the first child of the body so it reads as a banner.
+  if (body.firstChild) body.insertBefore(el, body.firstChild);
+  else body.appendChild(el);
+  return {
+    setVisible(visible: boolean): void {
+      if (visible) el.removeAttribute('hidden');
+      else el.setAttribute('hidden', '');
+    },
+  };
 }
 
 /** Render a lightweight status line (loading / error) into the container. */
 export function renderStatus(container: ShadowRoot | HTMLElement, message: string): void {
   const doc = container.ownerDocument ?? document;
-  container.replaceChildren();
+  const body = ensureOverlayChrome(container, doc);
   const p = doc.createElement('p');
   p.setAttribute('part', 'status');
   p.textContent = message; // textContent — safe even for error text
-  container.appendChild(p);
+  body.appendChild(p);
 }
 
 /**
@@ -212,12 +291,12 @@ export function renderInstallGate(
   installUrl?: string,
 ): void {
   const doc = container.ownerDocument ?? document;
-  container.replaceChildren();
+  const body = ensureOverlayChrome(container, doc);
 
   const p = doc.createElement('p');
   p.setAttribute('part', 'status');
   p.textContent = message; // textContent — safe
-  container.appendChild(p);
+  body.appendChild(p);
 
   if (installUrl) {
     const linkP = doc.createElement('p');
@@ -228,7 +307,7 @@ export function renderInstallGate(
     anchor.setAttribute('part', 'install-link');
     anchor.textContent = 'Install the PR Narrative Reader GitHub App';
     linkP.appendChild(anchor);
-    container.appendChild(linkP);
+    body.appendChild(linkP);
   }
 }
 

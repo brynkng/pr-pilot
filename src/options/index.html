@@ -96,6 +96,17 @@
         font-size: 0.8rem;
         opacity: 0.8;
       }
+      label.toggle {
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
+        font-weight: 500;
+        font-size: 0.85rem;
+        margin: 0;
+      }
+      label.toggle input {
+        width: auto;
+      }
       .explainer {
         font-size: 0.85rem;
         opacity: 0.85;
@@ -207,6 +218,15 @@
     </section>
 
     <div id="df-status" class="status" role="status" aria-live="polite"></div>
+
+    <!-- Reviewing preferences (persisted to chrome.storage.local; read live by
+         the content script's page driver). -->
+    <div class="row">
+      <label class="toggle" for="spotlight-toggle">
+        <input id="spotlight-toggle" type="checkbox" checked />
+        Spotlight code on the page (dim everything except the current chunk)
+      </label>
+    </div>
 
     <!-- Everything non-essential lives here, collapsed by default. -->
     <details class="disclosure settings">

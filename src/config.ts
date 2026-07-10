@@ -146,3 +146,37 @@ export async function saveAppSlugOverride(
   }
   await storage.set({ [APP_SLUG_OVERRIDE_STORAGE_KEY]: trimmed });
 }
+
+/**
+ * Storage key for the on-page "spotlight" preference — whether walking a chunk
+ * grays out everything except its lines on the GitHub diff. Default on.
+ */
+export const SPOTLIGHT_ENABLED_STORAGE_KEY = 'ui.spotlightEnabled' as const;
+
+/**
+ * Resolve whether the on-page spotlight is enabled. Defaults to `true` when the
+ * preference is unset or storage is unreadable (the feature ships on).
+ * @param storage Storage area to read from. Injectable for tests.
+ */
+export async function loadSpotlightEnabled(storage: ClientIdStorage): Promise<boolean> {
+  try {
+    const record = await storage.get(SPOTLIGHT_ENABLED_STORAGE_KEY);
+    const value = record[SPOTLIGHT_ENABLED_STORAGE_KEY];
+    if (typeof value === 'boolean') return value;
+  } catch {
+    // Storage unavailable — fall through to the default.
+  }
+  return true;
+}
+
+/**
+ * Persist the on-page spotlight preference.
+ * @param enabled Whether the spotlight is on.
+ * @param storage Storage area to write to. Injectable for tests.
+ */
+export async function saveSpotlightEnabled(
+  enabled: boolean,
+  storage: { set(items: Record<string, unknown>): Promise<void> },
+): Promise<void> {
+  await storage.set({ [SPOTLIGHT_ENABLED_STORAGE_KEY]: enabled });
+}

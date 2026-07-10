@@ -19,7 +19,13 @@
  */
 
 import { GithubUserTokenProvider } from '../background/github/auth.js';
-import { saveAppSlugOverride, saveClientIdOverride, type ClientIdStorage } from '../config.js';
+import {
+  saveAppSlugOverride,
+  saveClientIdOverride,
+  loadSpotlightEnabled,
+  saveSpotlightEnabled,
+  type ClientIdStorage,
+} from '../config.js';
 import { DEVICE_VERIFICATION_URL } from '../background/github/device-flow.js';
 import {
   GET_AUTH_STATE,
@@ -382,6 +388,30 @@ function bootstrap(): void {
 
   bindOptionsPage(elements);
   void bootstrapDeviceFlow(doc);
+  void bootstrapSpotlightToggle(doc);
+}
+
+/**
+ * Wire the "Spotlight code on the page" preference checkbox to
+ * `chrome.storage.local` (via {@link loadSpotlightEnabled}/{@link saveSpotlightEnabled}).
+ * The content script observes the same key and updates the page live. Best-effort
+ * and browser-only (dynamic polyfill import, mirroring the device-flow bootstrap).
+ */
+async function bootstrapSpotlightToggle(doc: Document): Promise<void> {
+  const toggle = doc.getElementById('spotlight-toggle');
+  if (!(toggle instanceof HTMLInputElement)) return;
+  const { default: browser } = await import('webextension-polyfill');
+  const storage = browser.storage.local as unknown as ClientIdStorage & {
+    set(items: Record<string, unknown>): Promise<void>;
+  };
+  try {
+    toggle.checked = await loadSpotlightEnabled(storage);
+  } catch {
+    toggle.checked = true; // default on
+  }
+  toggle.addEventListener('change', () => {
+    void saveSpotlightEnabled(toggle.checked, storage);
+  });
 }
 
 /**
