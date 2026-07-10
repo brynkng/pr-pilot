@@ -137,6 +137,37 @@ describe('runAnalysis (segment → noise → inject rank → manifest)', () => {
     expect(lastSubstantiveIdx).toBeLessThan(firstDemotedIdx);
   });
 
+  it('demotes a function moved to another file as "moved" noise', async () => {
+    const fn = [
+      'export function computeTotal(items) {',
+      '  let total = 0;',
+      '  for (const item of items) {',
+      '    total += item.price * item.quantity;',
+      '  }',
+      '  return total;',
+      '}',
+    ].join('\n');
+    // Removal patch: the function leaves src/lib/pricing.ts (old side only).
+    const removalPatch = [
+      `@@ -1,${fn.split('\n').length} +0,0 @@`,
+      ...fn.split('\n').map((l) => `-${l}`),
+    ].join('\n');
+
+    const input: AnalysisInput = {
+      pr: { owner: 'chartbeat', repo: 'chartbeat', number: 7, headSha: 'sha' },
+      files: [
+        { path: 'src/lib/pricing.ts', status: 'modified', additions: 0, deletions: 7, patch: removalPatch },
+        { path: 'src/lib/totals.ts', status: 'added', additions: 7, deletions: 0, patch: added(fn), content: fn },
+      ],
+      commits: [{ sha: 'sha', message: 'Move computeTotal into totals.ts' }],
+    };
+
+    const manifest = await runAnalysis(input, fakeRank, fsGrammarLoader);
+    const moved = manifest.chunks.find((c) => c.path === 'src/lib/totals.ts' && c.noise?.kind === 'moved');
+    expect(moved).toBeDefined();
+    expect(moved!.noise!.reason).toMatch(/moved unchanged from src\/lib\/pricing\.ts/i);
+  });
+
   it('injected ranker actually shapes scores + sequence', async () => {
     const manifest = await runAnalysis(sampleInput(), fakeRank, fsGrammarLoader);
     // fakeRank assigns a score to every chunk and a non-empty signal.
