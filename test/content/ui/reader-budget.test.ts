@@ -82,4 +82,21 @@ describe('Reader — attention budget & safe stop (U9)', () => {
     reader.setBudget({ kind: 'percent', value: 40 });
     expect(reader.mainCount).toBe(2);
   });
+
+  it('U5: an important chunk below the structural cutoff still appears in the walk after setBudget', () => {
+    const { root } = makeContainer();
+    const m = manifest([
+      chunk({ id: 'a', score: 10, important: true }), // below the top-1 cutoff, but important
+      chunk({ id: 'b', score: 90 }),
+      chunk({ id: 'c', score: 50 }),
+      chunk({ id: 'd', score: 20 }),
+    ]);
+    const reader = mountReader(root as unknown as ShadowRoot, m);
+    reader.setBudget({ kind: 'count', value: 1 });
+    // Union of top-1 (b) and important (a) → 2 above the line, in reading order.
+    expect(reader.mainCount).toBe(2);
+    const rootEl = root as unknown as FakeElement;
+    const ids = findByAttr(rootEl, 'part', 'chunk').map((c) => c.getAttribute('data-prnr-chunk-id'));
+    expect(ids).toContain('a');
+  });
 });

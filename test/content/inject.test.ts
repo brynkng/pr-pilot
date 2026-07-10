@@ -185,6 +185,26 @@ describe('renderManifest (U6 Reader UI seam)', () => {
     expect(btn).toHaveLength(1);
     expect(btn[0]!.collectText()).toContain('Files changed');
   });
+
+  it('mounts the whole-PR author-note banner when manifest.note is present (U8)', () => {
+    const doc = new FakeDocument();
+    const host = doc.createElement('div');
+    const root = host.attachShadow({ mode: 'open' }) as unknown as FakeShadowRoot;
+
+    renderManifest(root as unknown as ShadowRoot, { ...manifest(), note: 'Ignore the test churn.' });
+    const banner = findByAttr(root as unknown as FakeElement, 'part', 'pr-note');
+    expect(banner).toHaveLength(1);
+    expect(root.collectText()).toContain('Ignore the test churn.');
+  });
+
+  it('mounts no PR-note banner when manifest.note is absent', () => {
+    const doc = new FakeDocument();
+    const host = doc.createElement('div');
+    const root = host.attachShadow({ mode: 'open' }) as unknown as FakeShadowRoot;
+
+    renderManifest(root as unknown as ShadowRoot, manifest());
+    expect(findByAttr(root as unknown as FakeElement, 'part', 'pr-note')).toHaveLength(0);
+  });
 });
 
 describe('attachVerdictSync (U6 attach — no restructure)', () => {

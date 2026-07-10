@@ -143,6 +143,69 @@ describe('planBudget — safe-stop placement', () => {
   });
 });
 
+describe('planBudget — importance pins above the safe stop (U5, R7)', () => {
+  /** Build a main flow from (id, score, important) triples, in reading order. */
+  function mainWithImportance(
+    triples: ReadonlyArray<[string, number, boolean?]>,
+  ): ClassifiedChunk[] {
+    return triples.map(([id, score, important]) => ({
+      chunk: chunk({ id, score, ...(important !== undefined ? { important } : {}) }),
+      isNoise: false,
+    }));
+  }
+
+  it('Covers AE1. 8 important chunks with budget count:5 — all 8 above the line; count is 8; below-line excludes all important', () => {
+    const importantIds = ['i1', 'i2', 'i3', 'i4', 'i5', 'i6', 'i7', 'i8'];
+    const flow = mainWithImportance([
+      ...importantIds.map((id, i) => [id, i, true] as [string, number, boolean]),
+      ['top1', 100],
+      ['top2', 99],
+    ]);
+    const plan = planBudget(flow, { kind: 'count', value: 5 });
+    expect(plan.count).toBe(8 + 2); // union: 8 important + top-5 structural (top1/top2 overlap only 2 unique beyond important)
+    for (const id of importantIds) {
+      const entry = plan.budgeted.find((b) => b.chunk.id === id)!;
+      expect(entry.withinBudget).toBe(true);
+    }
+    const belowLine = plan.budgeted.filter((b) => !b.withinBudget).map((b) => b.chunk.id);
+    for (const id of importantIds) expect(belowLine).not.toContain(id);
+  });
+
+  it('no important chunks — behavior identical to today (regression)', () => {
+    const flow = mainWithImportance([
+      ['a', 10],
+      ['b', 50],
+      ['c', 30],
+    ]);
+    const plan = planBudget(flow, { kind: 'count', value: 1 });
+    expect(withinIds(plan)).toEqual(['b']);
+  });
+
+  it('an important chunk that also ranks in the top-K is not double-counted', () => {
+    const flow = mainWithImportance([
+      ['important-and-top', 100, true],
+      ['b', 50],
+      ['c', 30],
+    ]);
+    const plan = planBudget(flow, { kind: 'count', value: 1 });
+    expect(plan.count).toBe(1);
+    expect(withinIds(plan)).toEqual(['important-and-top']);
+  });
+
+  it('an important chunk below the structural cutoff is still above the line', () => {
+    const flow = mainWithImportance([
+      ['top', 100],
+      ['low-important', 1, true],
+      ['c', 50],
+    ]);
+    const plan = planBudget(flow, { kind: 'count', value: 1 });
+    expect(withinIds(plan).sort()).toEqual(['low-important', 'top']);
+    expect(plan.count).toBe(2);
+    // cutoffScore still describes the structural boundary (top, 100).
+    expect(plan.cutoffScore).toBe(100);
+  });
+});
+
 describe('BudgetController (control)', () => {
   const fourChunks = () =>
     manifest([
