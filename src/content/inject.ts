@@ -44,6 +44,7 @@ import {
   makeVerdictMessenger,
   renderRecap,
   ensureOverlayChrome,
+  measureOverlayInsets,
   type ReaderHandle,
   type VerdictMessenger,
 } from './ui/index.js';
@@ -190,7 +191,13 @@ export function renderManifest(
   // current id to its chunk (for the file path the driver hashes).
   const chunkById = new Map(manifest.chunks.map((c) => [c.id, c]));
   const pageWin = (doc as { defaultView?: Window }).defaultView ?? (globalThis as { window?: Window }).window;
-  const driver = pageWin ? createPageDriver(pageWin) : undefined;
+  const driver = pageWin
+    ? createPageDriver(pageWin, {
+        // Reveal scrolls to a spot the overlay isn't covering, based on where the
+        // user has docked/sized it right now.
+        getInsets: () => measureOverlayInsets(container, pageWin as Window & typeof globalThis),
+      })
+    : undefined;
   const hint = makePageHint(doc, body);
   const syncPage = (): void => {
     if (!driver) return;

@@ -25,6 +25,7 @@
  */
 
 import type { Chunk } from '../manifest-model/schema.js';
+import type { OverlayInsets } from './ui/overlay.js';
 
 /** Outcome of a reveal attempt (drives the caller's "open the diff tab" nudge). */
 export type RevealStatus =
@@ -49,6 +50,17 @@ const MAX_FOCUS_ROWS = 400;
 const LINE_RETRIES = 5;
 /** Delay between line-row re-checks (ms). */
 const LINE_RETRY_MS = 160;
+/**
+ * Top space to keep clear of GitHub's OWN sticky chrome (PR header + file
+ * toolbar) when the overlay isn't docked over the top. When it IS docked over
+ * the top, the overlay's reported inset supersedes this and we add only a small
+ * gap below it.
+ */
+const GH_STICKY_CLEARANCE = 72;
+/** Gap left below the overlay when it reserves the top, so content isn't flush. */
+const DOCK_GAP = 8;
+/** No reserved space — the default when the overlay geometry is unavailable. */
+const NO_INSETS: OverlayInsets = { top: 0, right: 0, bottom: 0, left: 0 };
 
 /** Static highlight + spotlight styling injected into the host page once. */
 const PAGE_CSS = `
@@ -110,6 +122,34 @@ function scrollIntoView(el: Element, block: 'start' | 'center'): void {
   });
 }
 
+/**
+ * Scroll `el` into the viewport band NOT covered by the overlay. `block: 'start'`
+ * lands its top just below the reserved top space (the overlay's top inset, or
+ * GitHub's sticky chrome when the overlay is elsewhere); `block: 'center'`
+ * centers it within the visible band (viewport minus the top/bottom insets), so
+ * a top- or bottom-docked panel never hides the target. Falls back to the native
+ * `scrollIntoView` when the window can't scroll-by or the element can't be
+ * measured (the test stub, older engines).
+ */
+function scrollIntoBand(win: Window, el: Element, insets: OverlayInsets, block: 'start' | 'center'): void {
+  const rect = (el as { getBoundingClientRect?: () => DOMRect }).getBoundingClientRect?.();
+  const scrollBy = (win as { scrollBy?: (o: ScrollToOptions) => void }).scrollBy;
+  const viewportH = win.innerHeight ?? 0;
+  if (!rect || typeof scrollBy !== 'function' || !viewportH) {
+    scrollIntoView(el, block);
+    return;
+  }
+  // The top of the usable band: below the overlay if it's docked there (+ a gap),
+  // otherwise below GitHub's own sticky header/toolbar.
+  const bandTop = insets.top > 0 ? insets.top + DOCK_GAP : GH_STICKY_CLEARANCE;
+  const bandBottom = viewportH - insets.bottom;
+  const delta =
+    block === 'center'
+      ? rect.top + rect.height / 2 - (bandTop + bandBottom) / 2
+      : rect.top - bandTop;
+  scrollBy.call(win, { top: delta, left: 0, behavior: 'smooth' });
+}
+
 /** Flash the focus highlight on `el`, restarting the animation each time. */
 function highlight(el: Element): void {
   el.classList?.remove(FOCUS_CLASS);
@@ -152,13 +192,14 @@ function hasDiffView(doc: Document): boolean {
  */
 export function createPageDriver(
   win: Window,
-  opts: { spotlight?: boolean } = {},
+  opts: { spotlight?: boolean; getInsets?: () => OverlayInsets } = {},
 ): {
   reveal(chunk: Chunk | undefined): Promise<RevealStatus>;
   setSpotlightEnabled(enabled: boolean): void;
   dispose(): void;
 } {
   const doc = win.document;
+  const getInsets = opts.getInsets ?? ((): OverlayInsets => NO_INSETS);
   let current: Element | undefined;
   // Whether the "gray out everything else" spotlight is on (user pref; default on).
   let spotlightEnabled = opts.spotlight !== false;
@@ -261,9 +302,13 @@ export function createPageDriver(
 
       ensureStyle(doc);
 
+      // The overlay's reserved edges right now — so we scroll to a spot it isn't
+      // covering (e.g. below a top dock, above a bottom dock).
+      const insets = getInsets();
+
       // Bring the file into view first — this forces GitHub's virtualized diff to
       // render the file's rows, so the target line becomes reachable.
-      scrollIntoView(fileEl, 'start');
+      scrollIntoBand(win, fileEl, insets, 'start');
 
       // Resolve the target: the chunk's true new-file line row when we can find
       // it (retrying while virtualized rows render), else the file container.
@@ -282,7 +327,7 @@ export function createPageDriver(
 
       if (current && current !== target) current.classList?.remove(FOCUS_CLASS);
       highlight(target);
-      scrollIntoView(target, 'center');
+      scrollIntoBand(win, target, insets, 'center');
       current = target;
 
       // Spotlight the chunk's line range (dim everything else), when enabled and
