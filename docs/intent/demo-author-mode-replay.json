@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "capturedAgainst": {
+    "owner": "brynkng",
+    "repo": "pr-pilot",
+    "baseSha": "eb13e409d2e685352f87c61364a42e3d189169de",
+    "headSha": "445d63ee0c3439604915c514c7864e4a0a7842fc",
+    "headBranch": "demo/author-mode-replay"
+  },
+  "entries": [
+    {
+      "anchor": {
+        "path": "src/content/ui/author-mode.ts",
+        "symbol": "reconcileIntentFiles",
+        "lines": [189, 205]
+      },
+      "decision": {
+        "chosen": "On export, reconcile the two writers of docs/intent/<branch>.json by unioning entries by anchor identity (path + optional symbol/lines) and merging field-wise: the incoming writer's touched fields win, while the existing writer's untouched fields (e.g. a skill-authored decision) are preserved.",
+        "alternativesRejected": [
+          {
+            "description": "Overwrite the committed intent file with the extension's local edits on export",
+            "reason": "Export emitted local-edits-only and would clobber the other writer's committed annotations"
+          }
+        ],
+        "rationale": "Two writers (this skill and the in-panel author mode) must converge on one file rather than clobber each other; anchor identity is the merge key, matching enrichWithIntent's anchor-matching semantics."
+      },
+      "confidence": 0.9,
+      "unit": "R6",
+      "important": true
+    },
+    {
+      "anchor": {
+        "path": "src/analysis/enrich.ts",
+        "symbol": "mergeEntryOntoChunk",
+        "lines": [169, 185]
+      },
+      "confidence": 0.9,
+      "important": true,
+      "note": "AI-flagged (data-integrity): the authored→structural merge. STRUCTURAL_FACT_KEYS (KTD-M3) is the guard that keeps author-supplied intent from moving a chunk's path, location, ranking signals, score, or noise classification. Highest-blast-radius correctness path — every reviewed chunk is merged through here. Read this first."
+    }
+  ]
+}
